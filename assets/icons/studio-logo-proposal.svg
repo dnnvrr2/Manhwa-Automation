@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 64 64" fill="none">
+  <title>Manhwa Studio — panel and play logo proposal</title>
+  <rect x="3" y="3" width="58" height="58" rx="16" fill="#E8AC54"/>
+  <path d="M16 45V19H23L32 31L41 19H48V45H41V31L32 42L23 31V45H16Z" fill="#211B14"/>
+  <path d="M29 21L38 26L29 31V21Z" fill="#FFF5DF"/>
+</svg>

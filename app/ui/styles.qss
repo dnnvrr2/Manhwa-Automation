@@ -45,6 +45,11 @@ QToolButton#previewToggle:hover { background: #1b1f29; border-color: #6c5ce7; co
 QToolButton#previewToggle:checked { background: #302a61; border-color: #887cff; color: #ffffff; }
 #detailCard { background: #12151c; border: 1px solid #1c2028; padding: 10px; color: #d9e4f4; }
 #narrationCard { background: #12151c; border: 1px solid #1c2028; padding: 9px; color: #edf3fc; }
+#scriptEditor { background: #0a0b0f; color: #e8edf5; border: 1px solid #2a3550; padding: 10px; selection-background-color: #6c5ce7; }
+#scriptEditor:focus { border-color: #887cff; }
+#scriptSummary { color: #aebbd0; font-size: 12px; }
+QPushButton[reviewState="invalid"] { background: #412129; border-color: #74313f; color: #ffadb7; }
+QPushButton[reviewState="valid"] { background: #14352b; border-color: #1f5b46; color: #86e6bc; }
 #backgroundMusicSource { color: #b9c8db; background: #0a0b0f; border: 1px solid #1c2028; padding: 6px 8px; }
 #statusCard { background: #0e1015; border: 1px solid #1c2028; padding: 3px 10px; }
 QPushButton { background: #14171e; border: 1px solid #1c2028; border-radius: 7px; min-height: 20px; padding: 7px 11px; font-weight: 600; }

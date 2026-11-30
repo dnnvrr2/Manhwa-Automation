@@ -1,0 +1,131 @@
+import type { BrowserWindow, NativeImage } from 'electron';
+import { mkdirSync, readFileSync, writeFileSync, readdirSync } from 'node:fs';
+import path from 'node:path';
+
+export async function runReleaseCheck(window: BrowserWindow, fixture: string, reports: string): Promise<Record<string, unknown>> {
+  fixture = path.resolve(fixture);
+  if (!path.basename(fixture).startsWith('release-check-fixtures-') || path.basename(path.dirname(fixture)) !== 'build') throw new Error('Invalid release fixture.');
+  mkdirSync(reports, { recursive: true });
+  const sources = ['red.png', 'blue.png', 'voice.wav', 'script.txt', 'transcript.json'];
+  const before = sources.map(name => readFileSync(path.join(fixture, name)));
+  const run = async <T>(fn: (...args: any[]) => T, ...args: unknown[]): Promise<Awaited<T>> => window.webContents.executeJavaScript(`(${fn.toString()})(...${JSON.stringify(args)})`);
+  const wait = async (fn: () => boolean, message: string) => {
+    const until = Date.now() + 45000;
+    while (!await run(fn)) { if (Date.now() > until) throw new Error(message + ': ' + await run(() => document.body.innerText)); await new Promise(r => setTimeout(r, 100)); }
+  };
+  const click = (selector: string) => run((s: string) => { const b = document.querySelector<HTMLButtonElement>(s); if (!b || b.disabled) throw new Error('Unavailable ' + s); b.click(); }, selector);
+  const revision = () => run(() => Number(document.querySelector('[data-project-revision]')?.getAttribute('data-project-revision')));
+  const changed = async (action: () => Promise<unknown>) => {
+    const previous = await revision(); await action(); const until = Date.now() + 15000;
+    while (await revision() <= previous) { if (Date.now() > until) throw new Error('Action did not advance revision'); await new Promise(r => setTimeout(r, 100)); }
+    await wait(() => !document.querySelector<HTMLButtonElement>('[data-project-save]')?.disabled, 'Action busy');
+  };
+  await wait(() => document.querySelector('[data-service-state]')?.getAttribute('data-service-state') === 'ready', 'Engine unavailable');
+  await click('[data-new-project]'); await wait(() => !document.querySelector<HTMLButtonElement>('[data-new-project]')?.disabled, 'Cancel creation stalled');
+  if (await run(() => !!document.querySelector('[data-project-save]'))) throw new Error('Cancelled creation changed project');
+  await click('[data-new-project]'); await wait(() => document.querySelector('h1')?.textContent === 'New chapter', 'New project not opened');
+  await wait(() => !!document.querySelector('[data-project-mode-dialog]'), 'Mode choice missing after naming');
+  await click('[data-project-mode="narrated"]'); await click('[data-project-mode-continue]');
+  await wait(() => !document.querySelector('[data-project-mode-dialog]'), 'Narrated mode did not open');
+  await changed(() => click('[data-import-panels-stage]'));
+  await click('#stage-edit');
+  await run(() => { (document.querySelector('.panel-organize') as HTMLDetailsElement).open = true; });
+  await click('[data-copy-panels]'); await wait(() => !document.querySelector<HTMLButtonElement>('[data-copy-panels]')?.disabled, 'Copy picker cancellation stalled');
+  if (readdirSync(fixture).some(name => name.startsWith('Numbered panels-'))) throw new Error('Cancelled copy picker created output');
+  await click('[data-copy-panels]'); await wait(() => document.querySelector('[data-copy-state]')?.getAttribute('data-copy-state') === 'ready', 'Numbered copies failed');
+  const copiedFolder = readdirSync(fixture).find(name => name.startsWith('Numbered panels-'));
+  if (!copiedFolder || !readFileSync(path.join(fixture,copiedFolder,'001.png')).equals(before[0]) || !readFileSync(path.join(fixture,copiedFolder,'002.png')).equals(before[1])) throw new Error('Numbered image bytes/order changed');
+  await click('[data-open-panel-copies]');
+  window.setContentSize(640,480); await new Promise(r=>setTimeout(r,150));
+  await run(()=>document.querySelector('[data-panel-copies]')!.scrollIntoView({block:'start'}));
+  await run(()=>new Promise<void>(r=>requestAnimationFrame(()=>requestAnimationFrame(()=>r()))));
+  const copyScreenshot=await new Promise<NativeImage>((resolve,reject)=>{
+    const timer=setTimeout(()=>{window.webContents.removeListener('paint',paint);reject(new Error('Copy controls paint timed out'));},5000);
+    const paint=(_event:Electron.Event,_dirty:Electron.Rectangle,frame:NativeImage)=>{clearTimeout(timer);resolve(frame);};
+    window.webContents.once('paint',paint);window.webContents.invalidate();
+  });
+  writeFileSync(path.join(reports,'frontend-numbered-copies.png'),copyScreenshot.toPNG());
+  window.setContentSize(1280,800);
+  await click('#stage-voice'); await wait(() => !!document.querySelector('[data-import-script]'), 'Voice workspace missing');
+  await changed(() => click('[data-import-script]'));
+  await changed(() => click('[data-import-narration]'));
+  await changed(() => click('[data-import-transcript]'));
+  await wait(() => !!document.querySelector('[data-review-match]'), 'Imported words did not align');
+  await wait(() => !!document.querySelector('[data-audio-word="1"]'), 'Transcript words unavailable');
+  await click('[data-audio-word="1"]');
+  await wait(() => !document.querySelector<HTMLButtonElement>('[data-cut-words]')?.disabled, 'Word selection failed');
+  await changed(() => click('[data-cut-words]'));
+  await wait(() => document.querySelector('[data-script-counts]')?.textContent?.includes('3 recognized words') ?? false, 'Cut did not update aligned script');
+  await click('#stage-edit'); await wait(() => !!document.querySelector('[data-caption-field="font"]'), 'Caption settings missing');
+  await run(() => {
+    const font = document.querySelector('[data-caption-field="font"]') as HTMLInputElement;
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(font, 'Arial'); font.dispatchEvent(new Event('input', { bubbles: true }));
+
+  });
+  await wait(() => !document.querySelector<HTMLButtonElement>('[data-caption-apply]')?.disabled, 'Style draft missing');
+  await changed(() => click('[data-caption-apply]'));
+  await click('#stage-export'); await wait(() => !!document.querySelector('[data-export-ready]'), 'New project preflight failed');
+  await run(() => {const size = document.querySelector('[data-video-resolution]') as HTMLSelectElement; size.value = '480x854'; size.dispatchEvent(new Event('change', {bubbles: true}));});
+  await changed(() => click('[data-video-apply]'));
+  await click('[data-render-preview]'); await wait(() => document.querySelector('[data-render-state]')?.getAttribute('data-render-state') === 'ready', 'Preview failed');
+  await wait(() => ((document.querySelector('[data-rendered-video]') as HTMLVideoElement)?.duration ?? 0) > 0, 'Preview metadata missing');
+  const preview = await run(() => { const v = document.querySelector('[data-rendered-video]') as HTMLVideoElement; return { width: v.videoWidth, height: v.videoHeight, duration: v.duration }; });
+  if (preview.width !== 240 || preview.height !== 426 || Math.abs(preview.duration - 2.4) > .12) throw new Error('Incorrect cut preview');
+  await click('[data-render-export]'); await wait(() => document.querySelector('[data-render-state]')?.getAttribute('data-render-state') === 'ready' && document.querySelector('[data-render-mode]')?.getAttribute('data-render-mode') === 'export', 'Final export failed');
+  await changed(() => click('[data-project-save]'));
+  const saved = readFileSync(path.join(fixture, 'New chapter.json'));
+  await click('[data-open-project]'); await wait(() => document.querySelector('[data-project-revision]')?.getAttribute('data-project-revision') === '0', 'Reopen failed');
+  await click('[data-new-project]'); await wait(() => !!document.querySelector('[data-project-error]'), 'Existing project was not protected');
+  if (!saved.equals(readFileSync(path.join(fixture, 'New chapter.json')))) throw new Error('Creation overwrote existing project');
+  await click('[data-open-help]'); await wait(() => !!document.querySelector('[data-dependency-diagnostics]'), 'Diagnostics missing');
+  const diagnostics = await run(() => document.querySelector('[data-dependency-diagnostics]')?.textContent);
+  await click('dialog button[aria-label="Close Workspace help"]');
+  window.setSize(640, 480); window.webContents.setZoomFactor(2);
+  await new Promise(r => setTimeout(r, 400));
+  const compactSizes = await run(() => ['html', 'body', '.studio', '.topbar', '.top-actions'].map(s => { const e = document.querySelector(s) as HTMLElement; return { selector: s, clientWidth: e.clientWidth, scrollWidth: e.scrollWidth }; }));
+  if (compactSizes.some(e => e.scrollWidth > e.clientWidth + 1)) throw new Error('Release controls overflow at 200%: ' + JSON.stringify(compactSizes));
+  await run(() => new Promise<void>(r => requestAnimationFrame(() => requestAnimationFrame(() => r()))));
+  const screenshot = await new Promise<NativeImage>((resolve, reject) => {
+    const timer = setTimeout(() => { window.webContents.removeListener('paint', paint); reject(new Error('Release paint timed out')); }, 5000);
+    const paint = (_event: Electron.Event, _dirty: Electron.Rectangle, frame: NativeImage) => { clearTimeout(timer); resolve(frame); };
+    window.webContents.once('paint', paint); window.webContents.invalidate();
+  });
+  writeFileSync(path.join(reports, 'frontend-release-compact.png'), screenshot.toPNG());
+  window.webContents.setZoomFactor(1); window.setContentSize(1280, 800);
+  await click('[data-new-project]');
+  await wait(() => !!document.querySelector('[data-project-mode-dialog]') && document.querySelector('h1')?.textContent === 'Image project', 'Image mode choice did not follow naming');
+  await click('[data-project-mode="images"]');
+  await wait(() => !!document.querySelector('[data-project-mode-ratio]'), 'Ratio choice missing');
+  if (await run(() => { const dialog = document.querySelector('dialog')!; return dialog.scrollWidth > dialog.clientWidth + 1; })) throw new Error('Mode chooser overflows');
+  const modeScreenshot = await window.webContents.capturePage(); writeFileSync(path.join(reports, 'frontend-project-mode.png'), modeScreenshot.toPNG());
+  await run(() => { const select = document.querySelector('[data-project-mode-ratio]') as HTMLSelectElement; select.value = '1080x1350'; select.dispatchEvent(new Event('change', { bubbles: true })); });
+  await click('[data-project-mode-continue]');
+  await wait(() => !document.querySelector('[data-project-mode-dialog]') && !document.querySelector<HTMLButtonElement>('[data-project-save]')?.disabled, 'Image mode did not open');
+  if (await run(() => !!document.querySelector('#stage-voice') || !!document.querySelector('[data-caption-editor]') || !!document.querySelector('[data-open-audio-editor]') || !!document.querySelector('[data-panel-effect]'))) throw new Error('Images mode exposes narration or motion controls');
+  let imageSaved = JSON.parse(readFileSync(path.join(fixture, 'Image project.json'), 'utf8'));
+  if (imageSaved.render_settings.image_video.mode !== 'images' || imageSaved.render_settings.image_video.strength !== 48 || imageSaved.render_settings.image_video.speed !== .2 || imageSaved.resolution.join() !== '1080,1350') throw new Error('Image project mode or ratio not saved');
+  await changed(() => click('[data-import-panels-stage]'));
+  await click('#stage-export');
+  await wait(() => !!document.querySelector('[data-export-ready]') && !!document.querySelector('[data-image-duration]'), 'Images-only workspace is not exportable');
+  await click('#stage-edit');
+  await wait(() => !!document.querySelector('[data-panel-preview]'), 'Image composition unavailable');
+  if (!await run(() => { const image = document.querySelector('[data-panel-preview]')!; const frame = image.closest('.portrait-canvas')!; const a = image.getBoundingClientRect(), b = frame.getBoundingClientRect(); return frame.querySelectorAll('img').length === 1 && Math.abs(a.width-b.width) < 3 && Math.abs(a.height-b.height) < 3; })) throw new Error('Overlay preview still has an inset or separate background');
+  await click('#stage-export');
+  await click('[data-image-reference]');
+  await click('[data-video-apply]');
+  await wait(() => !(document.querySelector('[data-render-preview]') as HTMLButtonElement).disabled, 'Reference preset did not apply');
+
+  if (await run(() => !!document.querySelector('[data-video-mode]'))) throw new Error('Project mode still lives in Export');
+  const ratios = await run(() => Array.from((document.querySelector('[data-video-resolution]') as HTMLSelectElement).options).map(o => o.value));
+  if (!['1080x1920','1080x1350','1080x1080'].every(value => ratios.includes(value))) throw new Error('Missing image aspect ratio');
+  await click('[data-render-preview]'); await wait(() => document.querySelector('[data-render-state]')?.getAttribute('data-render-state') === 'ready', 'Image preview failed');
+  await wait(() => (document.querySelector('[data-rendered-video]') as HTMLVideoElement)?.videoHeight === 300, 'Image preview is not 4:5');
+  await changed(() => click('[data-project-save]'));
+  await click('[data-reload-project]'); await wait(() => document.querySelector('[data-project-revision]')?.getAttribute('data-project-revision') === '0', 'Image reload failed');
+  if (await run(() => !!document.querySelector('[data-project-mode-dialog]') || !!document.querySelector('#stage-voice'))) throw new Error('Saved image project lost mode on reload');
+  await click('#stage-export');
+  await wait(() => !!document.querySelector('[data-image-duration]'), 'Saved image settings missing');
+  const imageScreenshot = await window.webContents.capturePage(); writeFileSync(path.join(reports, 'frontend-image-mode-workspace.png'), imageScreenshot.toPNG());
+  sources.forEach((name, i) => { if (!before[i].equals(readFileSync(path.join(fixture, name)))) throw new Error('Source changed: ' + name); });
+  return { modeChoiceAfterNaming: true, imagesOnlyWorkspace: true, imageModeSavedAndReopened: true, newProject: true, cancelledCreation: true, existingProjectProtected: true, importScriptNarrationTranscript: true, cutWords: true, numberedCopiesAndPickerCancellation: true, preview, exportedBytes: readFileSync(path.join(fixture, 'final.mp4')).length, saveReopen: true, sourceBytesPreserved: true, diagnostics, compactSizes, compact200Percent: true };
+}

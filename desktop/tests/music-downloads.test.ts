@@ -1,0 +1,23 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { isAudioRequest, isMusicDownloadJob, isMusicLibraryPage, parseEngineResponse } from '../contracts';
+import { DesktopProjects } from '../projects';
+import { MediaRegistry } from '../media-registry';
+import { ServiceClient } from '../service-client';
+test('download bridge validates metadata and accepts only asset IDs for timeline import', async () => {
+  const job={kind:'music-download-job',jobId:'a'.repeat(32),videoId:'abcdefghijk',state:'queued',downloadedBytes:0,totalBytes:null,percent:null,attempt:0,assetId:'',reused:false,errorCode:'',message:'Waiting'};
+  assert.ok(isMusicDownloadJob(job));
+  for(const change of [{state:'unknown'},{downloadedBytes:-1},{percent:101},{assetId:'../private'},{state:'ready'}])assert.equal(isMusicDownloadJob({...job,...change}),false);
+  assert.ok(parseEngineResponse(JSON.stringify({version:1,id:'j',ok:true,result:job})));
+  assert.ok(isAudioRequest({action:'use-music',assetId:'a'.repeat(64)}));
+  assert.equal(isAudioRequest({action:'use-music',assetId:'../../private'}),false);
+  assert.equal(isAudioRequest({action:'use-music',assetId:'a'.repeat(64),path:'private'}),false);
+  assert.ok(isMusicLibraryPage({kind:'music-library-page',offset:0,total:0,budgetBytes:100,usedBytes:0,items:[]}));
+  const client=new ServiceClient(process.cwd());
+  client.musicCommand=async()=>job as never;
+  const projects=new DesktopProjects(client,new MediaRegistry(),async()=>null,()=>{});
+  assert.ok(await projects.musicAction('music.download.start',{url:'abcdefghijk'}));
+  await assert.rejects(projects.musicAction('music.library.inspect',{assetId:'a'.repeat(64)}));
+  await assert.rejects(projects.musicAction('music.download.start',{url:'abcdefghijk',path:'private'}));
+  await assert.rejects(projects.musicAction('music.download.cancel',{jobId:'private'}));
+});

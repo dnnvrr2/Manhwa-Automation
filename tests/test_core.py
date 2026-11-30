@@ -1,12 +1,17 @@
 import json
+import io
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
-from app.core import assign_effects, assign_timings, group_captions, load_project, parse_elevenlabs, parse_elevenlabs_with_segments, safe_pan_bounds, safe_rename, save_project, set_effect, validate_render, write_ass
+from PySide6.QtGui import QColor
+from app.core import assign_effects, assign_timings, group_captions, load_project, parse_elevenlabs, parse_elevenlabs_with_segments, safe_pan_bounds, safe_rename, save_project, set_effect, update_transcript_from_script, validate_render, write_ass
 from app.models import CaptionSettings, EFFECTS, Panel, Project, TranscriptSegment, Word
 from app.renderer import panel_render_duration
 from app import renderer
+from app.ui.main_window import MainWindow, TimelinePreview
 
 class CoreTests(unittest.TestCase):
     def test_parser_ignores_whitespace_and_preserves_gap(self):
@@ -33,6 +38,59 @@ class CoreTests(unittest.TestCase):
     def test_safe_pan_bounds_are_nonnegative(self):
         horizontal, vertical = safe_pan_bounds(600, 1200, 1080, 1920)
         self.assertGreaterEqual(horizontal, 0); self.assertGreaterEqual(vertical, 0)
+    def test_script_lines_override_transcript_segments_and_caption_text(self):
+        source=[Word("A",.1,.2),Word("hero",.3,.5),Word("runs",.6,.8),Word("away",1.1,1.4)]
+        project=Project(panels=[Panel("one","one"),Panel("two","two")],source_words=source,source_segments=[TranscriptSegment("A hero runs away",.1,1.4)],script_text="A hero runs.\nAway!\n",voice_speed=1.0)
+        update_transcript_from_script(project)
+        self.assertEqual([segment.text for segment in project.segments],["A hero runs.","Away!"])
+        self.assertEqual([(p.start_time,p.end_time) for p in project.panels],[(.1,.8),(1.1,1.4)])
+        self.assertEqual([word.text for word in project.words],["A","hero","runs.","Away!"])
+        self.assertEqual([word.start for word in project.words],[.1,.3,.6,1.1])
+        self.assertEqual([caption.text for caption in project.captions],["A HERO RUNS.","AWAY!"])
+        self.assertEqual(len(project.source_segments),1)
+    def test_script_word_correction_keeps_transcript_timing_and_can_be_revised(self):
+        source=[Word("The",0,.2),Word("villian",.25,.6),Word("appears",.7,1.1)]
+        project=Project(source_words=source,source_segments=[TranscriptSegment("The villian appears",0,1.1)],script_text="The villain appears.",voice_speed=1.0)
+        update_transcript_from_script(project)
+        self.assertEqual([(word.start,word.end) for word in project.words],[(0,.2),(.25,.6),(.7,1.1)])
+        self.assertEqual([word.text for word in project.words],["The","villain","appears."])
+        project.script_text="The villain returns."
+        update_transcript_from_script(project)
+        self.assertEqual([word.text for word in project.words],["The","villain","returns."])
+        project.script_text=""
+        update_transcript_from_script(project)
+        self.assertEqual([word.text for word in project.words],["The","villian","appears"])
+        self.assertEqual(project.segments[0].text,"The villian appears")
+    def test_script_project_round_trip_preserves_original_words(self):
+        project=Project(source_words=[Word("helo",0,.4)],source_segments=[TranscriptSegment("helo",0,.4)],script_text="Hello!")
+        update_transcript_from_script(project)
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d)/"script-project.json"; save_project(project,str(path)); restored=load_project(str(path))
+        self.assertEqual(restored.script_text,"Hello!")
+        self.assertEqual(restored.source_words[0].text,"helo")
+        self.assertEqual(restored.words[0].text,"Hello!")
+        restored.script_text="Hello again!"; update_transcript_from_script(restored)
+        self.assertEqual([word.text for word in restored.words],["Hello","again!"])
+    def test_missing_script_ending_does_not_borrow_last_spoken_word_time(self):
+        project=Project(source_words=[Word("The",0,.2),Word("hero",.2,.6)],
+                        script_text="The hero\nThen a dragon appears",voice_speed=1.0)
+        update_transcript_from_script(project)
+        self.assertEqual([(w.start,w.end) for w in project.words[2:]],[(.6,.6)]*4)
+        self.assertEqual((project.segments[-1].start,project.segments[-1].end),(.6,.6))
+        self.assertTrue(any("no transcript timing" in issue for issue in validate_render(project)))
+    def test_missing_script_words_keep_gaps_without_overlapping_adjacent_words(self):
+        for start in (.6,1.0):
+            with self.subTest(next_word_start=start):
+                project=Project(source_words=[Word("The",0,.6),Word("hero",start,1.5)],
+                                script_text="The brave hero",voice_speed=1.0)
+                update_transcript_from_script(project)
+                self.assertEqual((project.words[1].start,project.words[1].end),(.6,start))
+                self.assertEqual((project.words[2].start,project.words[2].end),(start,1.5))
+    def test_zero_duration_recognized_word_is_not_missing_script_timing(self):
+        project=Project(source_words=[Word("The",0,.2),Word("hero",.2,.2)],
+                        script_text="The hero",voice_speed=1.0)
+        update_transcript_from_script(project)
+        self.assertFalse(any("no transcript timing" in issue for issue in validate_render(project)))
     def test_project_round_trip(self):
         panel=Panel("image.jpg","original.jpg",crop_path="cache/cropped.png",crop_rect=(.1,.2,.7,.6))
         project=Project(name="Chapter 12",panels=[panel],words=[Word("Hi",0,1)],background_music_path="music.mp3",background_music_volume=.32)
@@ -56,13 +114,42 @@ class CoreTests(unittest.TestCase):
             path=Path(d)/"old-project.json"; path.write_text(json.dumps(old)); project=load_project(str(path))
         self.assertEqual(project.caption_settings.horizontal_alignment,"center")
         self.assertEqual(project.caption_settings.horizontal_margin,50)
-        self.assertEqual(project.caption_settings.font_weight,"Bold")
+        self.assertEqual(project.caption_settings.font_weight,"Extra Bold")
         self.assertEqual(project.caption_settings.outline_color,"000000")
         self.assertEqual(project.caption_settings.shadow_color,"000000")
+        self.assertEqual(project.caption_settings.highlight_color,"FFFF00")
         self.assertEqual(project.caption_settings.timing_offset,0.0)
         self.assertEqual(project.caption_settings.highlight_mode,"word")
         self.assertEqual(project.background_music_path,"")
         self.assertAlmostEqual(project.background_music_volume,.16)
+    def test_legacy_caption_colors_migrate_to_rgb_once(self):
+        old={"caption_settings":{"normal_color":"332211","highlight_color":"00FFFF","outline_color":"0000FF","shadow_color":"FF0000"}}
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d)/"old-project.json"; path.write_text(json.dumps(old)); project=load_project(str(path))
+            self.assertEqual((project.caption_settings.normal_color,project.caption_settings.highlight_color,project.caption_settings.outline_color,project.caption_settings.shadow_color),("112233","FFFF00","FF0000","0000FF"))
+            save_project(project,str(path)); saved=json.loads(path.read_text()); restored=load_project(str(path))
+        self.assertEqual(saved["caption_color_format"],"rgb")
+        self.assertEqual(restored.caption_settings.highlight_color,"FFFF00")
+    def test_yellow_hex_matches_picker_preview_and_render(self):
+        self.assertEqual(MainWindow.caption_color(None,"FFFF00").name(),"#ffff00")
+        self.assertEqual(MainWindow.caption_color_value(None,QColor("#ffff00")),"FFFF00")
+        self.assertEqual(TimelinePreview.color(None,"FFFF00").name(),"#ffff00")
+        words=[Word("yellow",0,1)]
+        project=Project(words=words,captions=group_captions(words),caption_settings=CaptionSettings(highlight_color="FFFF00",highlight_mode="line"))
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d)/"yellow.ass"; write_ass(project,str(path)); ass=path.read_text(encoding="utf-8-sig")
+        self.assertIn("&H0000FFFF",ass)
+        self.assertIn("\\c&H00FFFF&",ass)
+    def test_new_caption_defaults_use_montserrat_extrabold_without_shadow(self):
+        settings=CaptionSettings()
+        self.assertEqual((settings.font,settings.font_weight,settings.shadow),("Montserrat","Extra Bold",0))
+        words=[Word("hello",0,1)]
+        project=Project(words=words,captions=group_captions(words))
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d)/"defaults.ass"; write_ass(project,str(path)); ass=path.read_text(encoding="utf-8-sig")
+        self.assertIn("Style: Default,Montserrat ExtraBold,64,",ass)
+        self.assertIn(",0,0,1,5,0,2,",ass)
+        self.assertIn("{\\b800}",ass)
     def test_old_panel_data_uses_uncropped_source(self):
         old={"name":"Old project","panels":[{"path":"original.png","original_file":"original.png"}]}
         with tempfile.TemporaryDirectory() as d:
@@ -79,8 +166,8 @@ class CoreTests(unittest.TestCase):
             path=Path(d)/"captions.ass"; write_ass(project,str(path)); ass=path.read_text(encoding="utf-8-sig")
         self.assertIn("PlayResX: 1080",ass)
         self.assertIn("PlayResY: 1920",ass)
-        self.assertIn("Style: Default,Impact,88,&H00112233,&H00445566,&H00010203,&H000A0B0C,0,0,0,0,100,100,0,0,1,7,4,3,123,123,410,1",ass)
-        self.assertIn("{\\b800\\c&H445566&}HELLO",ass)
+        self.assertIn("Style: Default,Impact,88,&H00332211,&H00665544,&H00030201,&H000C0B0A,0,0,0,0,100,100,0,0,1,7,4,3,123,123,410,1",ass)
+        self.assertIn("{\\b800\\c&H665544&}HELLO",ass)
     def test_write_ass_applies_caption_timing_offset(self):
         words=[Word("hello",.5,1.0)]
         project=Project(words=words,captions=group_captions(words),caption_settings=CaptionSettings(timing_offset=.25))
@@ -151,5 +238,12 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(renderer.panel_render_workers(1),1)
         with patch("app.renderer.os.cpu_count",return_value=8): self.assertEqual(renderer.panel_render_workers(4),2)
         with patch("app.renderer.os.cpu_count",return_value=4): self.assertEqual(renderer.panel_render_workers(4),1)
+    def test_ffmpeg_process_does_not_open_console_window(self):
+        with patch("app.renderer.subprocess.Popen") as popen:
+            process=popen.return_value; process.poll.return_value=0; process.returncode=0; process.stderr=io.StringIO(""); process.communicate.return_value=(None, "")
+            renderer._run(["ffmpeg","-version"])
+        expected=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+        self.assertEqual(popen.call_args.kwargs["creationflags"],expected)
+        self.assertEqual(popen.call_args.kwargs['stdin'],subprocess.DEVNULL)
 
 if __name__ == "__main__": unittest.main()

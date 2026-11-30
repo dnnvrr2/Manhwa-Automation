@@ -1,0 +1,6 @@
+{
+  "name": "manhwa-music-downloader",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": { "youtube-mp3-downloader": "0.7.11" }
+}

@@ -1,2 +1,18 @@
 # Generated renders and intermediate output
 /output/
+/.venv/
+__pycache__/
+*.py[cod]
+/build/
+/dist/
+/*.spec
+/node_modules/
+/.npm-cache/
+/.electron-cache/
+/engine/music-downloader/node_modules/
+/engine/music-downloader/runtime/
+/engine/youtube-resolver/bin/
+/engine/youtube-resolver/obj/
+/engine/youtube-resolver/runtime/
+
+/drive-uploader/client_secret.json

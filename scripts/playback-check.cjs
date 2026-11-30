@@ -1,0 +1,13 @@
+const { spawn } = require('node:child_process');
+const { readFileSync } = require('node:fs');
+const { createHash } = require('node:crypto');
+const { fixtures } = require('./playback-fixtures.cjs');
+const choices = fixtures(process.cwd());
+const hash = file => createHash('sha256').update(readFileSync(file)).digest('hex');
+const before = choices.map(hash);
+const env = { ...process.env, MANHWA_CHECK_PROJECTS: JSON.stringify(choices) };
+delete env.ELECTRON_RUN_AS_NODE; delete env.MANHWA_DEV_URL;
+const child = spawn(require('electron'), ['.', '--startup-check', '--playback-check'], { stdio: 'inherit', env, windowsHide: true });
+const timeout = setTimeout(() => { child.kill(); process.exitCode = 1; }, 60000);
+child.on('exit', code => { clearTimeout(timeout); process.exitCode = choices.every((file, i) => hash(file) === before[i]) ? code ?? 1 : 1; });
+child.on('error', error => { clearTimeout(timeout); console.error(error); process.exitCode = 1; });

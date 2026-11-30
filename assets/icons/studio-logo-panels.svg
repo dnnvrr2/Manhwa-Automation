@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 64 64" fill="none">
+  <title>Manhwa Studio — comic panels in motion</title>
+  <rect x="5" y="5" width="54" height="54" rx="13" fill="#E8AC54"/>
+  <path d="M14 14H25V50H14V14Z" fill="#211B14"/>
+  <path d="M30 14H50V26H30V14Z" fill="#211B14"/>
+  <path d="M30 31H50V50H30V31Z" fill="#211B14"/>
+  <path d="M36 35L45 40.5L36 46V35Z" fill="#FFF4DD"/>
+  <path d="M17 22H22M17 27H22M17 32H22" stroke="#E8AC54" stroke-width="2" stroke-linecap="round"/>
+</svg>

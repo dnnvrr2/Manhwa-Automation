@@ -2,16 +2,23 @@ from __future__ import annotations
 import copy, logging, os, sys, tempfile, threading
 from pathlib import Path
 from uuid import uuid4
-from PySide6.QtCore import QEvent, QObject, Qt, QRectF, QSize, QElapsedTimer, QThread, QUrl, Signal, QTimer, QSettings
+from PySide6.QtCore import QEvent, QObject, Qt, QRectF, QSize, QElapsedTimer, QThread, QUrl, Signal, QTimer, QSettings, QSignalBlocker
 from PySide6.QtGui import QDragEnterEvent, QDragLeaveEvent, QDropEvent, QWheelEvent
-from PySide6.QtGui import QAction, QColor, QFont, QFontMetrics, QIcon, QPainter, QPainterPath, QPalette, QPen, QPixmap, QUndoCommand, QUndoStack
+from PySide6.QtGui import QAction, QColor, QFont, QFontDatabase, QFontMetrics, QIcon, QPainter, QPainterPath, QPalette, QPen, QPixmap, QUndoCommand, QUndoStack
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (QAbstractItemView, QAbstractSpinBox, QApplication, QColorDialog, QDialog, QFileDialog, QFontComboBox, QFormLayout, QFrame, QGraphicsDropShadowEffect, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPushButton, QComboBox, QProgressBar, QPlainTextEdit, QScrollArea, QSlider, QSplitter, QTextEdit, QVBoxLayout, QWidget, QSizePolicy, QDoubleSpinBox, QSpinBox, QCheckBox, QTableWidget, QTableWidgetItem, QHeaderView, QToolButton, QStackedWidget, QStyledItemDelegate)
-from ..core import IMAGE_EXTENSIONS, assign_effects, assign_timings, group_captions, load_project, missing_sources, parse_elevenlabs_with_segments, safe_rename, save_project, set_effect
+from ..core import IMAGE_EXTENSIONS, assign_effects, assign_timings, captions_for_project, load_project, missing_sources, parse_elevenlabs_with_segments, safe_rename, save_project, script_mismatches, script_paragraphs, set_effect, update_transcript_from_script
 from ..logging_setup import configure_logging
-from ..models import CaptionSettings, EFFECTS, Panel, Project
-from ..renderer import RenderError, background_music_path as resolve_background_music_path, panel_render_duration, render
+from ..models import CaptionSettings, DEFAULT_VOICE_SPEED, DEFAULT_VOICE_PITCH, EFFECTS, Panel, Project, Word
+from ..phonon import transcribe_with_phonon
+from ..renderer import RenderError, background_music_path as resolve_background_music_path, export_youtube_copy, panel_render_duration, panel_render_timeline, render
+from ..image_video import images_only
+from ..voice import render_voice_preview, cut_time
+from ..core import delete_transcript_words
+from PySide6.QtWidgets import QSystemTrayIcon
+from .transcript_editor import TranscriptEditor
 from .crop_dialog import CropDialog, apply_crop, lock_crop_rect
+from .script_review import ScriptReviewDialog, highlight_span
 
 def panel_ids(widget):
     return [widget.item(index).data(Qt.UserRole) for index in range(widget.count())]
@@ -33,6 +40,14 @@ def configure_dark_palette(app):
 def asset_root() -> Path:
     if getattr(sys,"frozen",False): return Path(getattr(sys,"_MEIPASS",Path(sys.executable).resolve().parent))
     return Path(__file__).resolve().parents[2]
+
+def register_montserrat_fonts():
+    roots = [asset_root() / "assets" / "fonts"]
+    if os.environ.get("LOCALAPPDATA"):
+        roots.append(Path(os.environ["LOCALAPPDATA"]) / "Microsoft" / "Windows" / "Fonts")
+    for root in roots:
+        for font_file in root.glob("Montserrat-*.ttf"):
+            QFontDatabase.addApplicationFont(str(font_file))
 
 def app_logo() -> QIcon:
     return QIcon(str(asset_root() / "assets" / "icons" / "manhwa_studio.svg"))
@@ -132,8 +147,12 @@ class TimelinePreview(QLabel):
         for index, panel in enumerate(project.panels):
             duration = panel_render_duration(project, index)
             self.timeline.append((cursor, cursor + duration, panel)); cursor += duration
-        self.time = min(self.time, cursor); self.update()
-    def duration(self): return self.timeline[-1][1] if self.timeline else 0.0
+        self.time = min(self.time, self.duration()); self.update()
+    def duration(self):
+        if self.timeline:return self.timeline[-1][1]
+        if self.project and self.project.source_words:return cut_time(self.project.source_words[-1].end,self.project.audio_cuts)/self.project.voice_speed
+        if self.project and self.project.words:return self.project.words[-1].end
+        return 0.0
     def set_time(self, value): self.time = max(0.0, min(value, self.duration())); self.update()
     def active_panel(self):
         for start, end, panel in self.timeline:
@@ -147,9 +166,9 @@ class TimelinePreview(QLabel):
                 pixmap = pixmap.scaledToHeight(432, Qt.SmoothTransformation)
             self.pixmaps[path] = pixmap
         return self.pixmaps[path]
-    def color(self, bgr):
-        value = (bgr or "FFFFFF").replace("#", "").zfill(6)[-6:]
-        return QColor(int(value[4:6], 16), int(value[2:4], 16), int(value[0:2], 16))
+    def color(self, rgb):
+        value = (rgb or "FFFFFF").replace("#", "").zfill(6)[-6:]
+        return QColor(int(value[0:2], 16), int(value[2:4], 16), int(value[4:6], 16))
     def caption_at(self):
         if not self.project: return None
         offset = self.project.caption_settings.timing_offset
@@ -298,6 +317,25 @@ class PlayingHighlightDelegate(QStyledItemDelegate):
         if self.playing_id is None or index.data(Qt.UserRole) != self.playing_id: return
         painter.save(); pen=QPen(QColor(108,92,231,230)); pen.setWidth(3); painter.setPen(pen); painter.setBrush(Qt.NoBrush); painter.setRenderHint(QPainter.Antialiasing); painter.drawRoundedRect(option.rect.adjusted(3,3,-3,-3),8,8); painter.restore()
 
+class TranscriptCutCommand(QUndoCommand):
+    fields = ("source_words", "source_segments", "words", "segments", "captions", "script_text", "audio_cuts", "panels")
+
+    def __init__(self, win, before, after):
+        super().__init__("Remove transcript words and audio")
+        self.win, self.before, self.after = win, before, after
+
+    def apply(self, state):
+        self.win.script_debounce.stop()
+        for field in self.fields:
+            setattr(self.win.project, field, copy.deepcopy(getattr(state, field)))
+        self.win.sync_script_editor()
+        self.win.refresh()
+        self.win.show_selected()
+
+    def undo(self): self.apply(self.before)
+    def redo(self): self.apply(self.after)
+
+
 class ReorderCommand(QUndoCommand):
     def __init__(self, win, before, after): super().__init__("Reorder panels"); self.win,self.before,self.after=win,before,after
     def undo(self): self.win.project.panels=self.before[:]; self.win.refresh()
@@ -307,6 +345,36 @@ class PanelStateCommand(QUndoCommand):
     def __init__(self, win, before, after, name): super().__init__(name); self.win,self.before,self.after=win,copy.deepcopy(before),copy.deepcopy(after)
     def undo(self): self.win.project.panels=copy.deepcopy(self.before); self.win.refresh()
     def redo(self): self.win.project.panels=copy.deepcopy(self.after); self.win.refresh()
+
+class PanelMotionCommand(QUndoCommand):
+    """Change motion metadata without replacing panels or reloading images."""
+    def __init__(self, win, panel, changes, name):
+        super().__init__(name)
+        self.win = win; self.panel_id = panel.id
+        self.before = {field: getattr(panel, field) for field in changes}
+        self.after = changes.copy()
+    def apply(self, values):
+        for row, panel in enumerate(self.win.project.panels):
+            if panel.id != self.panel_id: continue
+            for field, value in values.items(): setattr(panel, field, value)
+            self.win.update_panel_motion(row)
+            break
+    def undo(self): self.apply(self.before)
+    def redo(self): self.apply(self.after)
+
+class MusicPlacementCommand(QUndoCommand):
+    fields = ("background_music_source_start", "background_music_start")
+    def __init__(self, win, before, after, panel_index):
+        super().__init__(f"Align music to Image {panel_index + 1}")
+        self.win=win; self.before=before; self.after=after; self.panel_index=panel_index
+    def apply(self, values, aligned):
+        for field, value in values.items(): setattr(self.win.project, field, value)
+        if self.win.background_music_marker is not None:
+            if aligned: self.win.background_music_marker['alignedPanel']=self.panel_index
+            else: self.win.background_music_marker.pop('alignedPanel',None)
+        self.win.set_timeline_project(preserve_time=True)
+    def undo(self): self.apply(self.before,False)
+    def redo(self): self.apply(self.after,True)
 
 class CaptionSettingsCommand(QUndoCommand):
     def __init__(self, win, before_settings, before_captions, after_settings, after_captions, merge_key):
@@ -328,8 +396,11 @@ class MainWindow(QMainWindow):
     TEXT_INPUT_TYPES = (QLineEdit, QTextEdit, QPlainTextEdit, QAbstractSpinBox)
 
     def __init__(self):
-        super().__init__(); QApplication.instance().setWindowIcon(app_logo()); self.setWindowIcon(app_logo()); self.project=Project(); self.project_path=""; self.undo=QUndoStack(self); self.settings=QSettings("ManhwaAutomation", "ManhwaEditor"); self.projects_directory(); self.project.name=self.next_project_path().stem; self._caption_pending={}; self._caption_change_session=0; self._updating_caption_controls=False; self._thumbnail_generation=0; self._thumbnail_workers=[]; self.caption_debounce=QTimer(self); self.caption_debounce.setSingleShot(True); self.caption_debounce.setInterval(120); self.caption_debounce.timeout.connect(self.commit_caption_changes); self.resize(1300,850); self.setMinimumSize(940,650); self._build(); QApplication.instance().installEventFilter(self); self.set_timeline_project(); self.update_window_title(); self.setAcceptDrops(True)
+        super().__init__(); QApplication.instance().setWindowIcon(app_logo()); self.setWindowIcon(app_logo()); self.project=Project(); self.project_path=""; self.undo=QUndoStack(self); self.settings=QSettings("ManhwaAutomation", "ManhwaEditor"); self.projects_directory(); self.project.name=self.next_project_path().stem; self._caption_pending={}; self._caption_change_session=0; self._updating_caption_controls=False; self._thumbnail_generation=0; self._thumbnail_workers=[]; self._voice_preview_dir=None; self._voice_preview_key=None; self._voice_preview_path=""; self._voice_preview_worker=None; self._voice_preview_pending=False; self.background_music_marker=None; self.voice_preview_debounce=QTimer(self); self.voice_preview_debounce.setSingleShot(True); self.voice_preview_debounce.setInterval(300); self.voice_preview_debounce.timeout.connect(self.build_voice_preview); self.caption_debounce=QTimer(self); self.caption_debounce.setSingleShot(True); self.caption_debounce.setInterval(120); self.caption_debounce.timeout.connect(self.commit_caption_changes); self.script_debounce=QTimer(self); self.script_debounce.setSingleShot(True); self.script_debounce.setInterval(350); self.script_debounce.timeout.connect(self.apply_script); self.resize(1300,850); self.setMinimumSize(940,650); self._build(); QApplication.instance().installEventFilter(self); self.set_timeline_project(); self.update_window_title(); self.setAcceptDrops(True)
         self.autosave=QTimer(self); self.autosave.setInterval(60_000); self.autosave.timeout.connect(self.autosave_project); self.autosave.start()
+        self.render_notifications=QSystemTrayIcon(self.windowIcon(),self)
+        self.render_notifications.setToolTip("Manhwa Automation")
+        self.render_notifications.messageClicked.connect(self.show_after_render_notification)
     def eventFilter(self, obj, event):
         if event.type() == QEvent.KeyPress and event.key() == Qt.Key_Space and not event.isAutoRepeat():
             focus=QApplication.focusWidget()
@@ -338,9 +409,20 @@ class MainWindow(QMainWindow):
                 self.toggle_timeline()
                 return True
         return super().eventFilter(obj,event)
+    def closeEvent(self,event):
+        if any(worker and worker.isRunning() for worker in
+               (getattr(self,"phonon_worker",None),self._voice_preview_worker,getattr(self,"worker",None))):
+            event.ignore(); self.status.setText("Background audio or render work is finishing. Close the app when it completes."); return
+        self.timeline_player.stop()
+        self.timeline_player.setSource(QUrl())
+        if self._voice_preview_dir is not None:
+            try:self._voice_preview_dir.cleanup()
+            except OSError:logging.warning("Temporary voice preview will be cleaned up after exit")
+        super().closeEvent(event)
     def _build(self):
+        self.mismatch_review_buttons=[]; self._script_mismatches=[]; self._script_review_key=None
         bar=self.menuBar(); file=bar.addMenu("Project")
-        for label,method,shortcut in [("New",self.new,"Ctrl+N"),("Open",self.open,"Ctrl+O"),("Save",self.save,"Ctrl+S"),("Save As",self.save_as,"Ctrl+Shift+S"),("Caption Settings",self.caption_settings,"")]:
+        for label,method,shortcut in [("New",self.new,"Ctrl+N"),("Open",self.open,"Ctrl+O"),("Save",self.save,"Ctrl+S"),("Save As",self.save_as,"Ctrl+Shift+S"),("Import Script (.txt)",self.import_script,""),("Import ElevenLabs JSON",self.import_transcript,""),("Caption Settings",self.caption_settings,"")]:
             action=QAction(label,self); action.triggered.connect(method)
             if shortcut: action.setShortcut(shortcut)
             file.addAction(action)
@@ -352,7 +434,7 @@ class MainWindow(QMainWindow):
         self.main_splitter.setStretchFactor(0,30); self.main_splitter.setStretchFactor(1,23); self.main_splitter.setStretchFactor(2,47); self.main_splitter.setSizes([310,240,450])
         apply_elevation(organizer_card); apply_preview_glow(preview_card); apply_elevation(settings_card)
         footer=QFrame(); footer.setObjectName("footerCard"); imports=QGridLayout(footer); imports.setContentsMargins(8,8,8,8); imports.setHorizontalSpacing(8); imports.setVerticalSpacing(6)
-        footer_actions=[("Import Voice",self.import_audio,"Choose the narration audio used for timing and timeline playback."),("Import ElevenLabs JSON",self.import_transcript,"Import a timestamped ElevenLabs transcript for timings and captions."),("Recalculate Timing",self.recalculate_timing,"Recalculate panel timings from the imported transcript."),("Full Preview (240p)",lambda:self.start_render(True),"Render a low-resolution preview. Requires imported panels."),("Final Render",lambda:self.start_render(False),"Render the final video. Requires panels and a matched transcript.")]
+        footer_actions=[("Import Voice + Transcribe",self.import_audio,"Import narration and generate timestamps with Phonon 2."),("Voice Settings",lambda:self.set_settings_tab(3),"Adjust narration speed and pitch."),("Recalculate Timing",self.recalculate_timing,"Recalculate panel timings from the transcript."),("Full Preview (240p)",lambda:self.start_render(True),"Render a low-resolution preview. Requires imported panels."),("Final Render",lambda:self.start_render(False),"Render the final video. Requires panels and a matched transcript.")]
         for column,(text,method,tooltip) in enumerate(footer_actions):
             button=QPushButton(text); button.clicked.connect(method); button.setToolTip(tooltip); button.setObjectName("primaryButton" if text == "Final Render" else ""); imports.addWidget(button,0,column)
         self.cancel=QPushButton("Cancel Render"); self.cancel.clicked.connect(self.cancel_render); self.cancel.setToolTip("Cancel the active render."); self.cancel.setObjectName("dangerButton"); self.cancel.setEnabled(False); imports.addWidget(self.cancel,0,5); layout.addWidget(footer)
@@ -367,6 +449,7 @@ class MainWindow(QMainWindow):
             button=QPushButton(text); button.clicked.connect(method); button.setToolTip(tooltip); button.setObjectName(name); button_grid.addWidget(button,index//2,index%2)
         layout.addLayout(button_grid)
         self.panel_counter=QLabel("Panels 0 / Segments -"); self.panel_counter.setObjectName("matchCounter"); counter_row=QHBoxLayout(); counter_row.addStretch(); counter_row.addWidget(self.panel_counter); layout.addLayout(counter_row)
+        layout.addWidget(self.build_mismatch_review_button())
         body=QHBoxLayout(); body.setSpacing(9)
         sidebar=QFrame(); sidebar.setObjectName("orderSidebar"); sidebar_layout=QVBoxLayout(sidebar); sidebar_layout.setContentsMargins(8,10,8,10); sidebar_layout.addWidget(self.section_label("PANEL ORDER"))
         self.panel_sidebar=PanelListWidget(); self.panel_sidebar.setViewMode(QListWidget.ListMode); self.panel_sidebar.setIconSize(QSize(28,40)); self.panel_sidebar.setSelectionMode(QListWidget.ExtendedSelection); self.panel_sidebar.setVerticalScrollMode(QListWidget.ScrollPerPixel); self.panel_sidebar.setMinimumWidth(152); self.panel_sidebar.setMaximumWidth(180); self.panel_sidebar.order_dropped.connect(self.record_reorder); self.panel_sidebar.itemSelectionChanged.connect(self.select_from_sidebar); sidebar_layout.addWidget(self.panel_sidebar,1); body.addWidget(sidebar,0)
@@ -386,7 +469,7 @@ class MainWindow(QMainWindow):
         page=QFrame(); page.setObjectName("previewModePage"); layout=QVBoxLayout(page); layout.setContentsMargins(0,0,0,0); layout.setSpacing(8)
         self.timeline_preview=TimelinePreview(); self.timeline_preview.setObjectName("timelinePreview"); self.timeline=self.timeline_preview; layout.addWidget(AspectPreviewHost(self.timeline_preview),1)
         self.timeline_play=QPushButton("Play"); self.timeline_play.clicked.connect(self.toggle_timeline); self.timeline_time=QLabel("0:00 / 0:00"); self.timeline_time.setAlignment(Qt.AlignCenter); self.timeline_slider=QSlider(Qt.Horizontal); self.timeline_slider.setRange(0,0); self.timeline_slider.sliderMoved.connect(self.scrub_timeline); layout.addWidget(self.timeline_play); layout.addWidget(self.timeline_time); layout.addWidget(self.timeline_slider)
-        self.timeline_audio=QAudioOutput(self); self.timeline_player=QMediaPlayer(self); self.timeline_player.setAudioOutput(self.timeline_audio); self.timeline_bgm_audio=QAudioOutput(self); self.timeline_bgm_player=QMediaPlayer(self); self.timeline_bgm_player.setAudioOutput(self.timeline_bgm_audio); self.timeline_bgm_player.setLoops(QMediaPlayer.Loops.Infinite); self.timeline_clock=QElapsedTimer(); self.timeline_timer=QTimer(self); self.timeline_timer.setInterval(16); self.timeline_timer.timeout.connect(self.update_timeline); self.timeline_playing=False; self.timeline_time_value=0.0; self.timeline_has_audio=False; self.timeline_has_bgm=False
+        self.timeline_audio=QAudioOutput(self); self.timeline_player=QMediaPlayer(self); self.timeline_player.setAudioOutput(self.timeline_audio); self.timeline_bgm_audio=QAudioOutput(self); self.timeline_bgm_player=QMediaPlayer(self); self.timeline_bgm_player.setAudioOutput(self.timeline_bgm_audio); self.timeline_bgm_player.setLoops(QMediaPlayer.Loops.Infinite); self.timeline_bgm_player.durationChanged.connect(self.sync_background_music_controls); self.timeline_clock=QElapsedTimer(); self.timeline_timer=QTimer(self); self.timeline_timer.setInterval(16); self.timeline_timer.timeout.connect(self.update_timeline); self.timeline_playing=False; self.timeline_time_value=0.0; self.timeline_has_audio=False; self.timeline_has_bgm=False
         return page
     def _build_panel_preview_page(self):
         page=QFrame(); page.setObjectName("previewModePage"); layout=QVBoxLayout(page); layout.setContentsMargins(0,0,0,0); layout.setSpacing(8)
@@ -396,19 +479,47 @@ class MainWindow(QMainWindow):
         card=QFrame(); card.setObjectName("panelCard"); outer=QVBoxLayout(card); outer.setContentsMargins(12,14,12,14); outer.setSpacing(8); outer.addWidget(self.section_label("SETTINGS & DETAILS"))
         tabs=QFrame(); tabs.setObjectName("settingsTabRow"); tab_layout=QHBoxLayout(tabs); tab_layout.setContentsMargins(0,0,0,0); tab_layout.setSpacing(4)
         self.settings_tab_buttons=[]
-        for index,(label,text) in enumerate((("Panel","Panel"),("Timing Plan","Timing\nPlan"),("Background Music","Background\nMusic"),("Captions","Captions"))):
+        for index,(label,text) in enumerate((("Panel","Panel"),("Timing Plan","Timing\nPlan"),("Script","Script"),("Voice","Voice"),("Background Music","Background\nMusic"),("Captions","Captions"))):
             tab=QToolButton(tabs); tab.setObjectName("settingsTab"); tab.setText(text); tab.setToolTip(label); tab.setAccessibleName(label); tab.setCheckable(True); tab.setAutoExclusive(True); tab.setToolButtonStyle(Qt.ToolButtonTextOnly); tab.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Fixed); tab.setFixedHeight(40); tab.clicked.connect(lambda _, index=index:self.set_settings_tab(index)); tab_layout.addWidget(tab,1); self.settings_tab_buttons.append(tab)
         outer.addWidget(tabs)
         self.settings_stack=QStackedWidget(); self.settings_stack.setObjectName("settingsStack")
 
         self.settings_scroll,panel_content,panel_layout=self.build_settings_page("settingsScroll","settingsStage")
-        self.detail=QLabel("Panel details"); self.detail.setObjectName("detailCard"); panel_layout.addWidget(self.detail); panel_layout.addWidget(self.section_label("NARRATION FOLLOWED")); self.following_text=QLabel("Import a timestamped ElevenLabs transcript to see the dialogue for this panel."); self.following_text.setObjectName("narrationCard"); self.following_text.setWordWrap(True); self.following_text.setMinimumHeight(58); panel_layout.addWidget(self.following_text)
+        self.detail=QLabel("Panel details"); self.detail.setObjectName("detailCard"); panel_layout.addWidget(self.detail); panel_layout.addWidget(self.section_label("NARRATION FOLLOWED")); self.following_text=QLabel("Import a timestamped transcript or transcribe the voice to see the dialogue for this panel."); self.following_text.setObjectName("narrationCard"); self.following_text.setWordWrap(True); self.following_text.setMinimumHeight(58); panel_layout.addWidget(self.following_text)
         form=QFormLayout(); form.setLabelAlignment(Qt.AlignLeft); self.effect=QComboBox(); self.effect.addItems([effect.replace("_"," ").title() for effect in EFFECTS]); self.effect.currentIndexChanged.connect(self.change_effect); self.anchor=QComboBox(); self.anchor.addItems(["center","top","bottom","left","right","custom"]); self.anchor.currentTextChanged.connect(self.change_anchor); self.start=QDoubleSpinBox(); self.end=QDoubleSpinBox()
+        self.effect.activated.connect(self.focus_panels_after_effect)
         for spin in (self.start,self.end): spin.setDecimals(3); spin.setMaximum(36000); spin.setSingleStep(.1); spin.editingFinished.connect(self.change_timing)
         form.addRow("Effect",self.effect); form.addRow("Zoom anchor",self.anchor); form.addRow("Start",self.start); form.addRow("End",self.end); panel_layout.addLayout(form); panel_layout.addStretch()
 
         self.timing_plan_scroll,timing_content,timing_layout=self.build_settings_page("settingsTabScroll","settingsTabStage")
         timing_layout.addWidget(self.section_label("EDIT DECISION PLAN")); self.effect_table=QTableWidget(0,5); self.effect_table.setHorizontalHeaderLabels(["Panel","Start","End","Effect","Source"]); self.effect_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch); self.effect_table.verticalHeader().setVisible(False); self.effect_table.setEditTriggers(QTableWidget.NoEditTriggers); self.effect_table.setMinimumHeight(140); self.effect_table.setMaximumHeight(16_777_215); timing_layout.addWidget(self.effect_table,1)
+
+        self.script_scroll,script_content,script_layout=self.build_settings_page("settingsTabScroll","settingsTabStage")
+        script_layout.addWidget(self.section_label("NARRATION SCRIPT"))
+        script_help=QLabel("One nonblank line = one paragraph and one panel. Captions use your script wording and imported word timestamps."); script_help.setWordWrap(True); script_layout.addWidget(script_help)
+        self.script_editor=QPlainTextEdit(); self.script_editor.setObjectName("scriptEditor"); self.script_editor.setPlaceholderText("Paste or type your script here.\nEach new line starts a new paragraph/panel."); self.script_editor.setMinimumHeight(260); self.script_editor.textChanged.connect(self.script_changed); script_layout.addWidget(self.script_editor,1)
+        self.script_summary=QLabel("0 paragraphs · Import voice for timing"); self.script_summary.setObjectName("scriptSummary"); self.script_summary.setWordWrap(True); script_layout.addWidget(self.script_summary)
+        script_actions=QHBoxLayout()
+        self.import_script_button=QPushButton("Import Script (.txt)"); self.import_script_button.clicked.connect(self.import_script); script_actions.addWidget(self.import_script_button)
+        apply_script_button=QPushButton("Apply Script"); apply_script_button.clicked.connect(self.apply_script); script_actions.addWidget(apply_script_button); script_layout.addLayout(script_actions)
+        script_layout.addWidget(self.build_mismatch_review_button())
+
+        self.voice_scroll,voice_content,voice_layout=self.build_settings_page("settingsTabScroll","settingsTabStage")
+        voice_layout.addWidget(self.section_label("NARRATION VOICE"))
+        self.voice_source=QLabel("Import a voice file to transcribe with Phonon 2."); self.voice_source.setWordWrap(True); voice_layout.addWidget(self.voice_source)
+        self.phonon_button=QPushButton("Transcribe / Retranscribe with Phonon 2"); self.phonon_button.setToolTip("Generate local English word timestamps from the original voice file."); self.phonon_button.clicked.connect(self.transcribe_audio); voice_layout.addWidget(self.phonon_button)
+        voice_form=QFormLayout(); self.voice_speed_control=QDoubleSpinBox(); self.voice_speed_control.setRange(.5,2.0); self.voice_speed_control.setDecimals(2); self.voice_speed_control.setSingleStep(.05); self.voice_speed_control.setSuffix("×"); self.voice_speed_control.setValue(self.project.voice_speed); self.voice_speed_control.valueChanged.connect(self.change_voice_speed); voice_form.addRow("Speed",self.voice_speed_control)
+        self.voice_pitch_control=QSpinBox(); self.voice_pitch_control.setRange(-12,12); self.voice_pitch_control.setSuffix(" semitones"); self.voice_pitch_control.setValue(self.project.voice_pitch); self.voice_pitch_control.valueChanged.connect(self.change_voice_pitch); voice_form.addRow("Pitch",self.voice_pitch_control); voice_layout.addLayout(voice_form)
+        voice_note=QLabel("Speed adjusts voice playback, word highlights, and panel timing. Pitch changes the voice tone without changing timing."); voice_note.setWordWrap(True); voice_layout.addWidget(voice_note)
+        self.voice_timing_label=QLabel("Transcript timing: —"); voice_layout.addWidget(self.voice_timing_label)
+        voice_help=QLabel("Select transcript text, then press Delete / Backspace or Remove Selected Words. Partial selections remove whole words and their audio. Undo restores both."); voice_help.setWordWrap(True); voice_layout.addWidget(voice_help)
+        self.voice_transcript=TranscriptEditor(); self.voice_transcript.setPlaceholderText("The recognized transcript appears here after transcription."); self.voice_transcript.setMinimumHeight(110); voice_layout.addWidget(self.voice_transcript,1)
+        self.voice_transcript.deleteRequested.connect(self.remove_transcript_selection)
+        self.voice_transcript.undoRequested.connect(self.undo.undo); self.voice_transcript.redoRequested.connect(self.undo.redo)
+        self.remove_transcript_button=QPushButton("Remove Selected Words + Audio"); self.remove_transcript_button.setEnabled(False); self.remove_transcript_button.clicked.connect(self.remove_transcript_selection); voice_layout.addWidget(self.remove_transcript_button)
+        self.voice_transcript.selectionChanged.connect(lambda:self.remove_transcript_button.setEnabled(self.voice_transcript.textCursor().hasSelection()))
+        voice_layout.addWidget(self.build_mismatch_review_button())
+        reset_voice=QPushButton("Reset voice speed and pitch"); reset_voice.clicked.connect(self.reset_voice_settings); voice_layout.addWidget(reset_voice); voice_layout.addStretch()
 
         self.background_music_scroll,music_content,music_layout=self.build_settings_page("settingsTabScroll","settingsTabStage")
         self.background_music_section=self.build_background_music_section(); music_layout.addWidget(self.background_music_section); music_layout.addStretch()
@@ -416,7 +527,7 @@ class MainWindow(QMainWindow):
         self.captions_scroll,captions_content,captions_layout=self.build_settings_page("settingsTabScroll","settingsTabStage")
         captions_layout.addWidget(self.build_caption_style_section()); captions_layout.addStretch()
 
-        self.settings_tab_scrolls=[self.settings_scroll,self.timing_plan_scroll,self.background_music_scroll,self.captions_scroll]
+        self.settings_tab_scrolls=[self.settings_scroll,self.timing_plan_scroll,self.script_scroll,self.voice_scroll,self.background_music_scroll,self.captions_scroll]
         for page in self.settings_tab_scrolls: self.settings_stack.addWidget(page)
         outer.addWidget(self.settings_stack,1); self.set_settings_tab(0)
         return card
@@ -448,23 +559,74 @@ class MainWindow(QMainWindow):
         section=QFrame(); section.setObjectName("backgroundMusic"); layout=QVBoxLayout(section); layout.setContentsMargins(8,8,8,8); layout.setSpacing(6); layout.addWidget(self.section_label("BACKGROUND MUSIC"))
         self.background_music_source=QLabel(); self.background_music_source.setObjectName("backgroundMusicSource"); self.background_music_source.setWordWrap(True); layout.addWidget(self.background_music_source)
         buttons=QHBoxLayout(); choose=QPushButton("Choose audio"); choose.clicked.connect(self.choose_background_music); use_default=QPushButton("Use default"); use_default.clicked.connect(self.use_default_background_music); buttons.addWidget(choose); buttons.addWidget(use_default); layout.addLayout(buttons)
-        volume_row=QHBoxLayout(); volume_row.addWidget(QLabel("Music volume")); self.background_music_volume_slider=QSlider(Qt.Horizontal); self.background_music_volume_slider.setRange(0,100); self.background_music_volume=QSpinBox(); self.background_music_volume.setRange(0,100); self.background_music_volume.setSuffix("%"); self.background_music_volume.setFixedWidth(76); self.background_music_volume_slider.valueChanged.connect(self.background_music_volume.setValue); self.background_music_volume.valueChanged.connect(self.background_music_volume_slider.setValue); self.background_music_volume_slider.valueChanged.connect(self.change_background_music_volume); volume_row.addWidget(self.background_music_volume_slider,1); volume_row.addWidget(self.background_music_volume); layout.addLayout(volume_row); self.sync_background_music_controls(); return section
+        volume_row=QHBoxLayout(); volume_row.addWidget(QLabel("Music volume")); self.background_music_volume_slider=QSlider(Qt.Horizontal); self.background_music_volume_slider.setRange(0,100); self.background_music_volume=QSpinBox(); self.background_music_volume.setRange(0,100); self.background_music_volume.setSuffix("%"); self.background_music_volume.setFixedWidth(76); self.background_music_volume_slider.valueChanged.connect(self.background_music_volume.setValue); self.background_music_volume.valueChanged.connect(self.background_music_volume_slider.setValue); self.background_music_volume_slider.valueChanged.connect(self.change_background_music_volume); volume_row.addWidget(self.background_music_volume_slider,1); volume_row.addWidget(self.background_music_volume); layout.addLayout(volume_row)
+        self.background_music_marker_label=QLabel("No marker set. Start or scrub the Timeline preview, then add one."); self.background_music_marker_label.setWordWrap(True); layout.addWidget(self.background_music_marker_label)
+        marker_actions=QHBoxLayout(); self.background_music_marker_button=QPushButton("Add music marker"); self.background_music_marker_button.clicked.connect(self.record_background_music_marker); self.background_music_align_button=QPushButton("Align selected image"); self.background_music_align_button.clicked.connect(self.align_music_marker_to_image); marker_actions.addWidget(self.background_music_marker_button); marker_actions.addWidget(self.background_music_align_button); layout.addLayout(marker_actions)
+        self.background_music_preview_button=QPushButton("Play music with Timeline preview"); self.background_music_preview_button.clicked.connect(self.toggle_image_music_preview); layout.addWidget(self.background_music_preview_button)
+        self.sync_background_music_controls(); return section
     def sync_background_music_controls(self):
         if not hasattr(self,"background_music_source"): return
         path=resolve_background_music_path(self.project); configured=self.project.background_music_path
-        if configured: text=f"Custom: {Path(configured).name}" if path else f"Custom file missing: {Path(configured).name}"
+        if self.project.background_music_enabled is False: text="Music disabled"
+        elif configured: text=f"Custom: {Path(configured).name}" if path else f"Custom file missing: {Path(configured).name}"
         elif path: text=f"Default: {path.name}"
         else: text="Default: add assets/background_music.mp3"
         self.background_music_source.setText(text); volume=round(max(0.0,min(1.0,self.project.background_music_volume))*100)
         self.background_music_volume_slider.blockSignals(True); self.background_music_volume.blockSignals(True); self.background_music_volume_slider.setValue(volume); self.background_music_volume.setValue(volume); self.background_music_volume_slider.blockSignals(False); self.background_music_volume.blockSignals(False)
+        image_mode=images_only(self.project)
+        self.background_music_marker_label.setVisible(image_mode); self.background_music_marker_button.setVisible(image_mode); self.background_music_align_button.setVisible(image_mode); self.background_music_preview_button.setVisible(image_mode)
+        self.background_music_marker_button.setEnabled(bool(image_mode and self.timeline_has_bgm))
+        self.background_music_marker_button.setText("Replace music marker" if self.background_music_marker is not None else "Add music marker")
+        self.background_music_align_button.setEnabled(bool(image_mode and self.timeline_has_bgm and self.background_music_marker is not None and self.selected_index() >= 0))
+        self.background_music_preview_button.setEnabled(bool(image_mode and self.timeline_has_bgm and self.timeline_preview.duration()))
+        self.background_music_preview_button.setText("Pause image preview" if self.timeline_playing else "Play music with Timeline preview")
+        if image_mode and self.background_music_marker is None:
+            self.background_music_marker_label.setText("No marker set. Play or scrub the Timeline preview to a music point, then add one.")
+        elif image_mode and self.background_music_marker is not None:
+            marker_time=self.timeline_label(float(self.background_music_marker['sourceTime']))
+            aligned=self.background_music_marker.get('alignedPanel')
+            self.background_music_marker_label.setText(f"Marker {marker_time} in the song aligned to Image {aligned+1}. Image durations are unchanged." if aligned is not None else f"Music marker at {marker_time} in the song. Select an image, then align it here.")
     def choose_background_music(self):
         path=QFileDialog.getOpenFileName(self,"Choose background music","","Audio (*.mp3 *.wav *.m4a *.aac *.ogg *.flac)")[0]
         if not path: return
-        self.project.background_music_path=path; self.set_timeline_project(); self.sync_background_music_controls(); self.status.setText(f"Background music: {Path(path).name}")
+        self.project.background_music_path=path; self.project.background_music_enabled=True; self.background_music_marker=None; self.set_timeline_project(); self.sync_background_music_controls(); self.status.setText(f"Background music: {Path(path).name}")
     def use_default_background_music(self):
-        self.project.background_music_path=""; self.set_timeline_project(); self.sync_background_music_controls(); self.status.setText("Using default background music")
+        self.project.background_music_path=""; self.project.background_music_enabled=True; self.background_music_marker=None; self.set_timeline_project(); self.sync_background_music_controls(); self.status.setText("Using default background music")
     def change_background_music_volume(self, value):
         self.project.background_music_volume=value/100; self.timeline_bgm_audio.setVolume(self.project.background_music_volume); self.sync_background_music_controls()
+    def toggle_image_music_preview(self):
+        if not images_only(self.project): return
+        self.set_preview_mode(0)
+        self.toggle_timeline()
+        self.sync_background_music_controls()
+    def record_background_music_marker(self):
+        if not images_only(self.project) or not self.timeline_has_bgm: return
+        path=resolve_background_music_path(self.project)
+        if not path: return
+        source_time=max(0.0,self.timeline_bgm_player.position()/1000)
+        self.background_music_marker={'sourceTime':source_time,'track':str(Path(path).resolve())}
+        self.sync_background_music_controls()
+        self.status.setText(f"Music marker set at {self.timeline_label(source_time)}")
+    def align_music_marker_to_image(self):
+        marker=self.background_music_marker; index=self.selected_index()
+        if not marker or not images_only(self.project) or index < 0 or index >= len(self.timeline_preview.timeline): return
+        target=self.timeline_preview.timeline[index][0]
+        source_start=float(self.project.background_music_source_start or 0.0)
+        placement_start=float(self.project.background_music_start or 0.0)
+        marker_time=float(marker['sourceTime'])
+        current_time=placement_start + marker_time - source_start
+        delta=target-current_time
+        next_start=placement_start + delta if delta > 0 else placement_start
+        next_source_start=source_start - delta if delta < 0 else source_start
+        source_end=float(self.project.background_music_source_end or self.timeline_bgm_player.duration()/1000 or self.project.background_music_duration or 0.0)
+        if next_start < 0 or next_source_start < 0 or next_source_start > marker_time or (source_end and next_source_start >= source_end):
+            QMessageBox.information(self,"Cannot align music marker","This image is outside the available music excerpt. Choose a later image or set a new music marker.")
+            return
+        before={"background_music_start":self.project.background_music_start,"background_music_source_start":self.project.background_music_source_start}
+        after={"background_music_start":next_start,"background_music_source_start":next_source_start}
+        self.undo.push(MusicPlacementCommand(self,before,after,index))
+        self.sync_background_music_controls()
+        self.status.setText(f"Music marker aligned to Image {index+1}. Save the project to keep this placement.")
     def build_caption_style_section(self):
         self.caption_style_section=QFrame(); self.caption_style_section.setObjectName("captionStyle")
         outer=QVBoxLayout(self.caption_style_section); outer.setContentsMargins(8,8,8,8); outer.setSpacing(8)
@@ -492,7 +654,7 @@ class MainWindow(QMainWindow):
         self.caption_margin=QSpinBox(); self.caption_margin.setRange(0,500); self.caption_margin.setSuffix(" px"); self.caption_margin.valueChanged.connect(lambda value:self.queue_caption_setting("horizontal_margin",value)); effects_form.addRow("Horizontal margin",self.caption_margin)
         self.caption_outline_slider,self.caption_outline=self.caption_slider_spin(0,20,5,"outline"); self.caption_outline_slider.setProperty("accentSlider",True); effects_form.addRow("Outline thickness",self.caption_position_row(self.caption_outline_slider,self.caption_outline))
         self.caption_outline_color=QPushButton(); self.caption_outline_color.clicked.connect(lambda:self.pick_caption_color("outline_color","Outline color")); effects_form.addRow("Outline color",self.caption_outline_color)
-        self.caption_shadow_slider,self.caption_shadow=self.caption_slider_spin(0,20,2,"shadow"); self.caption_shadow_slider.setProperty("accentSlider",True); effects_form.addRow("Shadow depth",self.caption_position_row(self.caption_shadow_slider,self.caption_shadow))
+        self.caption_shadow_slider,self.caption_shadow=self.caption_slider_spin(0,20,0,"shadow"); self.caption_shadow_slider.setProperty("accentSlider",True); effects_form.addRow("Shadow depth",self.caption_position_row(self.caption_shadow_slider,self.caption_shadow))
         self.caption_shadow_color=QPushButton(); self.caption_shadow_color.clicked.connect(lambda:self.pick_caption_color("shadow_color","Shadow color")); effects_form.addRow("Shadow color",self.caption_shadow_color)
         effects_layout.addLayout(effects_form); body.addWidget(self.effects_positioning_section)
         timing_form=QFormLayout(); timing_form.setLabelAlignment(Qt.AlignLeft); timing_form.setHorizontalSpacing(8); timing_form.setVerticalSpacing(6)
@@ -521,10 +683,10 @@ class MainWindow(QMainWindow):
         self.caption_style_body.setVisible(expanded); self.caption_style_section.setProperty("state","expanded" if expanded else "collapsed"); self.caption_style_section.style().unpolish(self.caption_style_section); self.caption_style_section.style().polish(self.caption_style_section)
     def caption_color(self, value):
         value=str(value or "000000").upper().replace("#","").zfill(6)[-6:]
-        try: return QColor(int(value[4:6],16),int(value[2:4],16),int(value[:2],16))
+        try: return QColor(int(value[:2],16),int(value[2:4],16),int(value[4:6],16))
         except ValueError: return QColor("black")
     def caption_color_value(self, color):
-        return f"{color.blue():02X}{color.green():02X}{color.red():02X}"
+        return f"{color.red():02X}{color.green():02X}{color.blue():02X}"
     def update_caption_color_button(self, button, value):
         color=self.caption_color(value); swatch=QPixmap(18,18); swatch.fill(color); button.setIcon(QIcon(swatch)); button.setText(color.name().upper())
     def pick_caption_color(self, field, title):
@@ -539,8 +701,7 @@ class MainWindow(QMainWindow):
         for control in controls: control.blockSignals(False)
         self.update_caption_color_button(self.caption_normal_color,s.normal_color); self.update_caption_color_button(self.caption_highlight_color,s.highlight_color); self.update_caption_color_button(self.caption_outline_color,s.outline_color); self.update_caption_color_button(self.caption_shadow_color,s.shadow_color); self._updating_caption_controls=False
     def rebuild_captions(self):
-        s=self.project.caption_settings
-        self.project.captions=group_captions(self.project.words,s.grouping,s.all_caps) if self.project.words else []
+        self.project.captions=captions_for_project(self.project)
     def queue_caption_setting(self, field, value, rebuild=False):
         if self._updating_caption_controls: return
         settings=self.project.caption_settings
@@ -625,7 +786,7 @@ class MainWindow(QMainWindow):
             for column,value in enumerate((f"{p.sequence:03d}",f"{p.start_time:.3f}",f"{p.end_time:.3f}",p.effect.replace("_"," ").title(),p.effect_source)):
                 self.effect_table.setItem(row,column,QTableWidgetItem(value))
         self.thumbnail_worker=ThumbnailWorker(self.project.panels,self._thumbnail_generation); self._thumbnail_workers.append(self.thumbnail_worker); self.thumbnail_worker.thumbnail.connect(self.set_thumbnail); self.thumbnail_worker.finished.connect(lambda worker=self.thumbnail_worker:self.retire_thumbnail_worker(worker)); self.thumbnail_worker.start()
-        self.update_panel_counter(); self.set_timeline_project(preserve_time=True); self.sync_caption_controls(); self.sync_background_music_controls()
+        self.update_panel_counter(); self.set_timeline_project(preserve_time=True); self.sync_caption_controls(); self.sync_background_music_controls(); self.sync_voice_controls()
     def retire_thumbnail_worker(self, worker):
         if worker in self._thumbnail_workers: self._thumbnail_workers.remove(worker)
     def set_thumbnail(self,generation,panel_id,pixmap):
@@ -667,12 +828,15 @@ class MainWindow(QMainWindow):
         self.status.setText(f"Cropped panel {panel.sequence:03d}")
     def selected_index(self):
         item=self.panels.currentItem(); return self.panels.row(item) if item else -1
-    def show_selected(self):
+    def show_selected(self, switch_tab=True, sync_timeline=True):
         i=self.selected_index()
         if i<0:return
-        self.set_settings_tab(0)
+        keep_music_tab=(images_only(self.project) and hasattr(self,"settings_stack") and self.settings_stack.currentIndex() == 4)
+        if switch_tab and not keep_music_tab: self.set_settings_tab(0)
         p=self.project.panels[i]; self.panel_sidebar.blockSignals(True); self.panel_sidebar.setCurrentRow(i); self.panel_sidebar.blockSignals(False); pix=QPixmap(p.render_path); self.preview.set_panel(pix,p.effect,p.zoom_anchor,p.duration); self.detail.setText(f"Panel {p.sequence:03d}\nStart: {p.start_time:.3f}  End: {p.end_time:.3f}\nDuration: {p.duration:.3f} sec"); self.following_text.setText(self.panel_narration(p))
-        self.effect.blockSignals(True); self.effect.setCurrentIndex(EFFECTS.index(p.effect)); self.effect.blockSignals(False); self.anchor.blockSignals(True); self.anchor.setCurrentText(p.zoom_anchor); self.anchor.blockSignals(False); self.start.setValue(p.start_time); self.end.setValue(p.end_time); self.sync_timeline_to_panel(p)
+        self.effect.blockSignals(True); self.effect.setCurrentIndex(EFFECTS.index(p.effect)); self.effect.blockSignals(False); self.anchor.blockSignals(True); self.anchor.setCurrentText(p.zoom_anchor); self.anchor.blockSignals(False); self.start.setValue(p.start_time); self.end.setValue(p.end_time)
+        if sync_timeline:self.sync_timeline_to_panel(p)
+        if hasattr(self,"background_music_align_button"): self.sync_background_music_controls()
     def sync_timeline_to_panel(self,panel):
         if self.timeline_playing: self.pause_timeline()
         active=self.timeline_preview.active_panel()
@@ -693,9 +857,9 @@ class MainWindow(QMainWindow):
         if 0 <= segment_index < len(self.project.segments):
             return self.project.segments[segment_index].text
         if self.project.segments:
-            return "No narration segment is assigned to this extra panel. Add or remove panels until the counter matches."
+            return "No narration paragraph is assigned to this extra panel. Add or remove panels until the counter matches."
         if not self.project.words:
-            return "Import a timestamped ElevenLabs transcript to see the dialogue for this panel."
+            return "Import a timestamped transcript or transcribe the voice to see the dialogue for this panel."
         words = [word.text for word in self.project.words if word.end > panel.start_time and word.start < panel.end_time]
         return " ".join(words) if words else "No spoken words fall within this panel’s current timing."
     def record_reorder(self, before_ids, after_ids):
@@ -717,29 +881,216 @@ class MainWindow(QMainWindow):
     def rename_panels(self):
         try: safe_rename(self.project.panels); self.refresh(); self.status.setText("Panel files renamed safely.")
         except Exception as e: self.error(str(e))
+    def focus_panels_after_effect(self,*_):
+        # The popup restores its own focus as it closes; transfer it afterwards.
+        QTimer.singleShot(0,lambda:self.panels.setFocus(Qt.OtherFocusReason))
     def change_effect(self,i):
         n=self.selected_index()
-        if n>=0:
-            before=self.project.panels[:]; set_effect(self.project.panels,n,EFFECTS[i]); self.undo.push(PanelStateCommand(self,before,self.project.panels,"Change effect")); self.show_selected()
+        if n>=0 and 0 <= i < len(EFFECTS):
+            panel=self.project.panels[n]
+            changes={"effect": EFFECTS[i], "effect_source": "manual"}
+            if any(getattr(panel,field) != value for field,value in changes.items()):
+                self.undo.push(PanelMotionCommand(self,panel,changes,"Change effect"))
     def change_anchor(self,value):
         n=self.selected_index()
-        if n>=0:
-            before=self.project.panels[:]; self.project.panels[n].zoom_anchor=value; self.undo.push(PanelStateCommand(self,before,self.project.panels,"Change zoom anchor")); self.show_selected()
+        if n>=0 and self.project.panels[n].zoom_anchor != value:
+            self.undo.push(PanelMotionCommand(self,self.project.panels[n],{"zoom_anchor":value},"Change zoom anchor"))
+    def update_panel_motion(self,row):
+        panel=self.project.panels[row]
+        for column,value in ((3,panel.effect.replace("_"," ").title()),(4,panel.effect_source)):
+            self.effect_table.item(row,column).setText(value)
+        if self.selected_index() == row:
+            with QSignalBlocker(self.effect), QSignalBlocker(self.anchor):
+                self.effect.setCurrentIndex(EFFECTS.index(panel.effect))
+                self.anchor.setCurrentText(panel.zoom_anchor)
+            self.preview.set_panel(self.preview.source,panel.effect,panel.zoom_anchor,panel.duration)
+        self.timeline_preview.update()
     def change_timing(self):
         n=self.selected_index()
         if n>=0 and self.end.value() > self.start.value():
             before=self.project.panels[:]; self.project.panels[n].start_time,self.project.panels[n].end_time=self.start.value(),self.end.value(); self.undo.push(PanelStateCommand(self,before,self.project.panels,"Change panel timing"))
     def import_audio(self):
         p=QFileDialog.getOpenFileName(self,"Import voice","","Audio (*.mp3 *.wav *.m4a)")[0]
-        if p:self.project.audio_path=p; self.set_timeline_project(); self.status.setText(f"Voice: {Path(p).name}")
+        if not p:return
+        self.undo.clear(); self.project.audio_cuts=[]
+        self.project.audio_path=p; self.project.transcript_path=""; self.project.source_words=[]; self.project.source_segments=[]; self.project.words=[]; self.project.segments=[]; self.project.captions=[]
+        self.refresh(); self.update_script_summary(); self.set_settings_tab(3); self.status.setText(f"Voice: {Path(p).name}. Starting Phonon 2…"); self.transcribe_audio()
     def import_transcript(self):
         p=QFileDialog.getOpenFileName(self,"Import ElevenLabs JSON","","JSON (*.json)")[0]
         if not p:return
         try:
-            _,self.project.words,self.project.segments=parse_elevenlabs_with_segments(p); self.project.transcript_path=p; s=self.project.caption_settings; self.project.captions=group_captions(self.project.words,s.grouping,s.all_caps); assign_timings(self.project.panels,self.project.words,self.project.segments); self.refresh(); self.status.setText(f"Timestamps detected: {len(self.project.segments)} narration segments; {len(self.project.words)} words; {len(self.project.captions)} captions."); self.show_selected()
+            _,self.project.source_words,self.project.source_segments=parse_elevenlabs_with_segments(p); self.project.audio_cuts=[]; self.undo.clear(); self.project.transcript_path=p; update_transcript_from_script(self.project); self.refresh(); self.update_script_summary(); self.status.setText(f"Timestamps detected: {len(self.project.segments)} narration paragraphs; {len(self.project.words)} words; {len(self.project.captions)} captions."); self.show_selected()
         except ValueError as e:self.error(str(e))
+    def transcribe_audio(self):
+        if getattr(self,"phonon_worker",None) and self.phonon_worker.isRunning():
+            self._pending_phonon=True; return
+        audio_path=self.project.audio_path
+        if not audio_path or not Path(audio_path).is_file():
+            return self.error("Import an existing narration audio file first.")
+        project=self.project
+        self.phonon_button.setEnabled(False)
+        self.status.setText("Transcribing voice with Phonon 2…")
+        self.phonon_worker=Worker(lambda _: transcribe_with_phonon(audio_path))
+        self.phonon_worker.done.connect(lambda words: self.phonon_done(project,audio_path,words))
+        self.phonon_worker.failed.connect(self.error)
+        self.phonon_worker.finished.connect(lambda worker=self.phonon_worker:self.phonon_finished(worker))
+        self.phonon_worker.start()
+    def phonon_done(self,project,audio_path,words):
+        if self.project is not project or self.project.audio_path != audio_path:
+            self.status.setText("Phonon 2 finished for a previous voice or project; current project was left unchanged.")
+            return
+        project.source_words=words
+        project.audio_cuts=[]; self.undo.clear()
+        # CLI segments are 25–35 second decode windows, not panel paragraphs.
+        project.source_segments=[]
+        project.transcript_path=""
+        update_transcript_from_script(project)
+        self.refresh(); self.update_script_summary(); self.show_selected()
+        self.status.setText(f"Phonon 2: {len(words)} timed words; {len(project.captions)} captions.")
+    def phonon_finished(self,worker):
+        if getattr(self,"phonon_worker",None) is worker: self.phonon_worker=None
+        self.phonon_button.setEnabled(True)
+        if getattr(self,"_pending_phonon",False):
+            self._pending_phonon=False; QTimer.singleShot(0,self.transcribe_audio)
+    def sync_voice_controls(self):
+        if not hasattr(self,"voice_speed_control"): return
+        self.voice_speed_control.blockSignals(True); self.voice_pitch_control.blockSignals(True)
+        self.voice_speed_control.setValue(self.project.voice_speed); self.voice_pitch_control.setValue(self.project.voice_pitch)
+        self.voice_speed_control.blockSignals(False); self.voice_pitch_control.blockSignals(False)
+        name=Path(self.project.audio_path).name if self.project.audio_path else "No voice imported"
+        self.voice_source.setText(f"{name} · {len(self.project.source_words)} timed words")
+        original_end=cut_time(self.project.source_words[-1].end,self.project.audio_cuts) if self.project.source_words else 0.0
+        self.voice_timing_label.setText(f"Transcript timing: {original_end:.1f}s original → {original_end / self.project.voice_speed:.1f}s adjusted" if original_end else "Transcript timing: —")
+        transcript=" ".join(word.text for word in self.project.source_words)
+        if self.voice_transcript.toPlainText() != transcript:self.voice_transcript.setPlainText(transcript)
+        self.update_script_summary(pending=self.script_debounce.isActive())
+    def remove_transcript_selection(self):
+        cursor=self.voice_transcript.textCursor()
+        if not cursor.hasSelection():return
+        if getattr(self,"phonon_worker",None) and self.phonon_worker.isRunning():
+            self.status.setText("Wait for transcription to finish before cutting words."); return
+        text=self.voice_transcript.toPlainText()
+        # QTextCursor positions are UTF-16 code units.
+        start=len(text.encode("utf-16-le")[:cursor.selectionStart()*2].decode("utf-16-le",errors="ignore"))
+        end=len(text.encode("utf-16-le")[:cursor.selectionEnd()*2].decode("utf-16-le",errors="ignore"))
+        selected=[]; position=0
+        for i,word in enumerate(self.project.source_words):
+            if position < end and position+len(word.text) > start:selected.append(i)
+            position+=len(word.text)+1
+        if not selected:return
+        self.script_debounce.stop(); self.pause_timeline()
+        before=copy.deepcopy(self.project); after=copy.deepcopy(self.project)
+        delete_transcript_words(after,selected[0],selected[-1]+1)
+        self.undo.push(TranscriptCutCommand(self,before,after))
+        self.status.setText(f"Removed {len(selected)} words and their audio. Ctrl+Z restores the cut.")
+    def change_voice_speed(self,value):
+        old_speed=self.project.voice_speed
+        if value == old_speed:return
+        self.project.voice_speed=value
+        self.timeline_time_value *= old_speed / value
+        if self.project.source_words:update_transcript_from_script(self.project)
+        self.refresh(); self.status.setText(f"Voice speed: {value:.2f}×. Transcript and panel times updated.")
+    def change_voice_pitch(self,value):
+        if value == self.project.voice_pitch:return
+        self.project.voice_pitch=value; self.refresh(); self.status.setText(f"Voice pitch: {value:+d} semitones.")
+    def reset_voice_settings(self):
+        old_speed=self.project.voice_speed
+        self.project.voice_speed=DEFAULT_VOICE_SPEED; self.project.voice_pitch=DEFAULT_VOICE_PITCH
+        self.timeline_time_value *= old_speed / DEFAULT_VOICE_SPEED
+        if self.project.source_words:update_transcript_from_script(self.project)
+        self.refresh(); self.status.setText("Voice speed and pitch reset.")
+    def import_script(self):
+        path=QFileDialog.getOpenFileName(self,"Import script","","Text files (*.txt)")[0]
+        if not path:return
+        try:
+            raw=Path(path).read_bytes()
+            encoding="utf-16" if raw.startswith((b"\xff\xfe",b"\xfe\xff")) else "utf-8-sig"
+            try:
+                script=raw.decode(encoding)
+            except UnicodeDecodeError:
+                if encoding == "utf-16":raise
+                script=raw.decode("cp1252")
+        except (OSError,UnicodeError) as exc:
+            return self.error(f"Could not import script: {exc}")
+        self.script_debounce.stop()
+        self.project.script_text=script.replace("\r\n","\n").replace("\r","\n")
+        self.sync_script_editor(); self.apply_script(); self.set_settings_tab(2)
+        count=len(script_paragraphs(self.project.script_text))
+        timing="Timing updated." if self.project.source_words else "Import voice to add timing."
+        self.status.setText(f"Imported {Path(path).name}: {count} paragraph{'s' if count != 1 else ''}. {timing}")
+    def script_changed(self):
+        self.project.script_text=self.script_editor.toPlainText()
+        self.update_script_summary(pending=True)
+        self.script_debounce.start()
+    def update_script_summary(self, pending=False):
+        count=len(script_paragraphs(self.project.script_text))
+        source=f"{len(self.project.source_words)} timed words available" if self.project.source_words else "Import voice for Phonon 2 timing"
+        suffix=" · Applying…" if pending and self.project.source_words else ""
+        self.script_summary.setText(f"{count} paragraph{'s' if count != 1 else ''} · {source}{suffix}")
+        self.update_mismatch_review(pending)
+    def build_mismatch_review_button(self):
+        button=QPushButton("Script / transcript: import both to compare")
+        button.setEnabled(False); button.clicked.connect(self.review_script_mismatches)
+        button.setToolTip("Review differences in wording, with script locations and voice timestamps.")
+        self.mismatch_review_buttons.append(button)
+        return button
+    def update_mismatch_review(self,pending=False):
+        ready=bool(script_paragraphs(self.project.script_text) and self.project.source_words)
+        if pending and ready:
+            label="Script / transcript: checking…"; state="neutral"
+        elif ready:
+            key=(self.project.script_text,tuple((word.text,word.start,word.end) for word in self.project.source_words),tuple(self.project.audio_cuts))
+            if key != self._script_review_key:
+                self._script_review_key=key
+                timed_words=[Word(w.text,cut_time(w.start,self.project.audio_cuts),cut_time(w.end,self.project.audio_cuts)) for w in self.project.source_words]
+                self._script_mismatches=script_mismatches(self.project.script_text,timed_words)
+                self.script_editor.setExtraSelections([]); self.voice_transcript.setExtraSelections([])
+            count=len(self._script_mismatches)
+            label=f"Review {count} script / transcript mismatch{'es' if count != 1 else ''}" if count else "Script / transcript: wording matches"
+            state="invalid" if count else "valid"
+        else:
+            self._script_review_key=None; self._script_mismatches=[]
+            self.script_editor.setExtraSelections([]); self.voice_transcript.setExtraSelections([])
+            label="Script / transcript: import both to compare"; state="neutral"
+        for button in self.mismatch_review_buttons:
+            button.setText(label); button.setEnabled(ready and not pending)
+            button.setProperty("reviewState",state)
+            button.style().unpolish(button); button.style().polish(button)
+    def review_script_mismatches(self):
+        if self.script_debounce.isActive():self.apply_script()
+        self.update_mismatch_review()
+        if not self._script_mismatches:
+            self.status.setText("Script and transcript wording match (case and punctuation ignored).")
+            return
+        dialog=ScriptReviewDialog(self.project.script_text," ".join(word.text for word in self.project.source_words),self._script_mismatches,self.project.voice_speed,self)
+        if dialog.exec() != QDialog.Accepted:return
+        mismatch=dialog.selected_mismatch
+        highlight_span(self.script_editor,mismatch.script_start,mismatch.script_end)
+        highlight_span(self.voice_transcript,mismatch.transcript_start,mismatch.transcript_end)
+        if dialog.destination == "script":
+            self.set_settings_tab(2); self.script_editor.setFocus()
+            self.script_scroll.ensureWidgetVisible(self.script_editor)
+        else:
+            self.set_settings_tab(3); self.voice_transcript.setFocus()
+            self.voice_scroll.ensureWidgetVisible(self.voice_transcript)
+            self.pause_timeline(); self.set_timeline_time(mismatch.start/self.project.voice_speed,True)
+        self.status.setText(f"{mismatch.kind}: script paragraph {mismatch.paragraph_start}, voice {mismatch.start/self.project.voice_speed:.2f}s.")
+    def sync_script_editor(self):
+        self.script_editor.blockSignals(True); self.script_editor.setPlainText(self.project.script_text); self.script_editor.blockSignals(False); self.update_script_summary()
+    def apply_script(self):
+        self.script_debounce.stop()
+        if not self.project.source_words:
+            self.update_script_summary(); return
+        selected=self.panels.currentItem(); selected_id=selected.data(Qt.UserRole) if selected else None
+        update_transcript_from_script(self.project); self.refresh(); self.update_script_summary()
+        if selected_id:
+            for row,panel in enumerate(self.project.panels):
+                if panel.id == selected_id:
+                    self.panels.blockSignals(True); self.panels.setCurrentRow(row); self.panels.blockSignals(False); self.show_selected(False); break
+        self.status.setText(f"Script applied: {len(self.project.segments)} narration paragraphs and {len(self.project.captions)} captions.")
     def recalculate_timing(self):
-        if not self.project.words: return self.error("Import a timestamped ElevenLabs JSON first.")
+        if self.script_debounce.isActive(): self.apply_script()
+        if not self.project.words: return self.error("Import a timestamped transcript or transcribe the voice first.")
         before=self.project.panels[:]; assign_timings(self.project.panels,self.project.words,self.project.segments); self.undo.push(PanelStateCommand(self,before,self.project.panels,"Recalculate timing"))
     def projects_directory(self):
         directory=Path.cwd()/"projects"; directory.mkdir(parents=True,exist_ok=True); return directory
@@ -749,14 +1100,15 @@ class MainWindow(QMainWindow):
             suffix=path.stem[len("Project_"):]
             if suffix.isdigit(): indexes.append(int(suffix))
         return directory/f"Project_{max(indexes,default=0)+1:03d}.json"
-    def new(self): self.project=Project(name=self.next_project_path().stem); self.project_path=""; self.undo.clear(); self.refresh(); self.update_window_title()
+    def new(self): self.script_debounce.stop(); self.background_music_marker=None; self.project=Project(name=self.next_project_path().stem); self.project_path=""; self.undo.clear(); self.sync_script_editor(); self.refresh(); self.update_window_title()
     def open(self):
         p=QFileDialog.getOpenFileName(self,"Open project",str(self.projects_directory()),"Manhwa project (*.json)")[0]
         if p:
             try:
-                self.project=load_project(p); self.project_path=p; self.refresh(); self.update_window_title(); missing=missing_sources(self.project); self.status.setText(f"Opened {Path(p).name}" + (f" — {len(missing)} missing source file(s)" if missing else "")); self.remember_project(p)
+                self.script_debounce.stop(); self.background_music_marker=None; self.project=load_project(p); self.undo.clear(); self.project_path=p; self.sync_script_editor(); self.refresh(); self.update_window_title(); missing=missing_sources(self.project); self.status.setText(f"Opened {Path(p).name}" + (f" — {len(missing)} missing source file(s)" if missing else "")); self.remember_project(p)
             except Exception as e:self.error(str(e))
     def save(self):
+        if self.script_debounce.isActive(): self.apply_script()
         if not self.project_path:return self.save_as()
         save_project(self.project,self.project_path); self.remember_project(self.project_path); self.update_window_title(); self.status.setText("Project saved")
     def save_as(self):
@@ -764,7 +1116,9 @@ class MainWindow(QMainWindow):
         if p:self.project_path=p; self.project.name=Path(p).stem; self.save()
     def autosave_project(self):
         if not self.project_path:return
-        try: save_project(self.project,self.project_path+".autosave.json")
+        try:
+            if self.script_debounce.isActive(): self.apply_script()
+            save_project(self.project,self.project_path+".autosave.json")
         except Exception: logging.exception("Autosave failed")
     def remember_project(self,path):
         paths=self.settings.value("recent_projects",[],type=list); paths=[path]+[x for x in paths if x!=path]; self.settings.setValue("recent_projects",paths[:10])
@@ -773,12 +1127,13 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(f"Manhwa Studio — {name}")
     def update_panel_counter(self):
         panel_count, segment_count = len(self.project.panels), len(self.project.segments)
+        noun = "Paragraphs" if script_paragraphs(self.project.script_text) else "Segments"
         if not segment_count:
-            text, state = f"Panels {panel_count} / Segments —", "neutral"
+            text, state = f"Panels {panel_count} / {noun} —", "neutral"
         elif panel_count == segment_count:
-            text, state = f"Panels {panel_count} / Segments {segment_count} (MATCH)", "valid"
+            text, state = f"Panels {panel_count} / {noun} {segment_count} (MATCH)", "valid"
         else:
-            text, state = f"Panels {panel_count} / Segments {segment_count} (MISMATCH)", "invalid"
+            text, state = f"Panels {panel_count} / {noun} {segment_count} (MISMATCH)", "invalid"
         self.panel_counter.setText(text); self.panel_counter.setProperty("state", state); self.panel_counter.style().unpolish(self.panel_counter); self.panel_counter.style().polish(self.panel_counter)
         self.panel_grid_host.set_empty_state(panel_count == 0)
     def timeline_label(self, seconds):
@@ -793,44 +1148,146 @@ class MainWindow(QMainWindow):
             if item.data(Qt.UserRole) == panel_id:
                 self.panels.scrollToItem(item,QListWidget.PositionAtCenter)
                 break
+        if self.timeline_playing:self.follow_playing_panel()
+    def follow_playing_panel(self):
+        active=self.timeline_preview.active_panel()
+        if not active:return
+        panel_id=active[2].id
+        for row in range(self.panels.count()):
+            item=self.panels.item(row)
+            if item.data(Qt.UserRole) != panel_id:continue
+            # Playback selection must not trigger a user-selection pause or seek.
+            # Moving focus away from a timing field must not commit it to the new panel.
+            with QSignalBlocker(self.panels), QSignalBlocker(self.start), QSignalBlocker(self.end):
+                self.panels.setCurrentRow(row)
+                self.show_selected(sync_timeline=False)
+                self.panels.setFocus(Qt.OtherFocusReason)
+            self.panels.scrollToItem(item,QListWidget.PositionAtCenter)
+            sidebar_item=self.panel_sidebar.item(row)
+            if sidebar_item:self.panel_sidebar.scrollToItem(sidebar_item,QListWidget.PositionAtCenter)
+            break
     def set_timeline_project(self,preserve_time=False):
         previous_time=self.timeline_time_value if preserve_time else 0.0
         self.pause_timeline(); self.timeline_preview.set_project(self.project); duration = self.timeline_preview.duration()
         self.timeline_slider.setRange(0, round(duration * 1000))
-        self.timeline_has_audio = bool(self.project.audio_path and Path(self.project.audio_path).exists())
+        image_mode=images_only(self.project)
+        voice_source=self.project.audio_path if not image_mode and self.project.audio_path and Path(self.project.audio_path).is_file() else ""
+        key=None if image_mode else self.current_voice_preview_key()
+        self._voice_preview_pending=bool(key and (key != self._voice_preview_key or not Path(self._voice_preview_path).is_file()))
+        if self._voice_preview_pending:
+            voice_source=""
+            if key != getattr(self,"_voice_preview_failed_key",None): self.voice_preview_debounce.start()
+        elif key:
+            voice_source=self._voice_preview_path
+        else:
+            self.voice_preview_debounce.stop()
+        self.timeline_has_audio=bool(voice_source)
+        self.timeline_play.setEnabled(not self._voice_preview_pending)
         background_music=resolve_background_music_path(self.project); self.timeline_has_bgm=bool(background_music)
-        self.timeline_player.setSource(QUrl.fromLocalFile(self.project.audio_path) if self.timeline_has_audio else QUrl())
-        self.timeline_bgm_player.setSource(QUrl.fromLocalFile(str(background_music)) if self.timeline_has_bgm else QUrl()); self.timeline_bgm_audio.setVolume(max(0.0,min(1.0,self.project.background_music_volume)))
-        self.set_timeline_time(min(previous_time,duration),seek_audio=preserve_time)
+        self.timeline_player.setSource(QUrl.fromLocalFile(voice_source) if self.timeline_has_audio else QUrl())
+        self.timeline_bgm_player.setSource(QUrl.fromLocalFile(str(background_music)) if self.timeline_has_bgm else QUrl()); self.timeline_bgm_player.setLoops(QMediaPlayer.Loops.Infinite if self.project.background_music_loop else QMediaPlayer.Loops.Once); self.timeline_bgm_audio.setVolume(max(0.0,min(1.0,self.project.background_music_volume)))
+        active_track=str(Path(background_music).resolve()) if background_music else None
+        if self.background_music_marker and self.background_music_marker.get('track') != active_track: self.background_music_marker=None
+        self.set_timeline_time(min(previous_time,duration),seek_audio=True)
+        self.sync_background_music_controls()
+    def current_voice_preview_key(self):
+        path=Path(self.project.audio_path)
+        if not path.is_file() or (self.project.voice_speed == 1.0 and self.project.voice_pitch == 0 and not self.project.audio_cuts): return None
+        stat=path.stat()
+        return (str(path),stat.st_mtime_ns,stat.st_size,self.project.voice_speed,self.project.voice_pitch,tuple(self.project.audio_cuts))
+    def build_voice_preview(self):
+        key=self.current_voice_preview_key()
+        if not key or key == self._voice_preview_key or key == getattr(self,"_voice_preview_failed_key",None): return
+        if self._voice_preview_worker and self._voice_preview_worker.isRunning(): return
+        if self._voice_preview_dir is None:self._voice_preview_dir=tempfile.TemporaryDirectory(prefix="manhwa-voice-")
+        output=str(Path(self._voice_preview_dir.name)/f"{uuid4().hex}.wav")
+        self._voice_preview_worker=Worker(lambda _:render_voice_preview(key[0],output,key[3],key[4],key[5]))
+        self._voice_preview_worker.done.connect(lambda path:self.voice_preview_done(key,path))
+        self._voice_preview_worker.failed.connect(lambda message:self.voice_preview_failed(key,message))
+        self._voice_preview_worker.finished.connect(lambda worker=self._voice_preview_worker:self.voice_preview_finished(worker))
+        self._voice_preview_worker.start()
+        self.status.setText("Preparing adjusted voice preview…")
+    def voice_preview_done(self,key,path):
+        if key != self.current_voice_preview_key(): return
+        self._voice_preview_key=key; self._voice_preview_path=path
+        self.set_timeline_project(preserve_time=True)
+    def voice_preview_failed(self,key,message):
+        logging.error("Voice preview: %s",message)
+        self._voice_preview_failed_key=key
+        if key == self.current_voice_preview_key():self.status.setText(f"Voice preview failed: {message}")
+    def voice_preview_finished(self,worker):
+        if self._voice_preview_worker is worker:self._voice_preview_worker=None
+        key=self.current_voice_preview_key()
+        if key and key != self._voice_preview_key and key != getattr(self,"_voice_preview_failed_key",None):
+            self.voice_preview_debounce.start(0)
+    def sync_background_music_to_timeline(self, seconds, *, seek=False, play=False):
+        if not self.timeline_has_bgm: return
+        player=self.timeline_bgm_player
+        placement_start=max(0.0,float(self.project.background_music_start or 0.0))
+        placement_end=float(self.project.background_music_end or 0.0)
+        source_start=max(0.0,float(self.project.background_music_source_start or 0.0))
+        source_end=float(self.project.background_music_source_end or player.duration()/1000 or self.project.background_music_duration or 0.0)
+        if seconds < placement_start or (placement_end and seconds >= placement_end):
+            if player.playbackState() == QMediaPlayer.PlaybackState.PlayingState: player.pause()
+            if seconds < placement_start and seek: player.setPosition(round(source_start*1000))
+            return
+        source_time=source_start + seconds - placement_start
+        if source_end and source_time >= source_end:
+            if not self.project.background_music_loop:
+                if player.playbackState() == QMediaPlayer.PlaybackState.PlayingState: player.pause()
+                return
+            span=source_end-source_start
+            if span <= 0:
+                if player.playbackState() == QMediaPlayer.PlaybackState.PlayingState: player.pause()
+                return
+            source_time=source_start + (source_time-source_start) % span
+        expected=round(source_time*1000)
+        actual=player.position()
+        if seek or player.playbackState() != QMediaPlayer.PlaybackState.PlayingState or abs(actual-expected) > 750:
+            player.setPosition(expected)
+        if play:
+            if player.playbackState() != QMediaPlayer.PlaybackState.PlayingState: player.play()
+        elif player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            player.pause()
     def set_timeline_time(self, seconds, seek_audio=False):
         duration = self.timeline_preview.duration(); self.timeline_time_value = max(0.0, min(seconds, duration)); self.timeline_preview.set_time(self.timeline_time_value); self.highlight_playing_panel()
         self.timeline_slider.setValue(round(self.timeline_time_value * 1000)); self.timeline_time.setText(f"{self.timeline_label(self.timeline_time_value)} / {self.timeline_label(duration)}")
         if seek_audio and self.timeline_has_audio: self.timeline_player.setPosition(round(self.timeline_time_value * 1000))
-        if seek_audio and self.timeline_has_bgm: self.timeline_bgm_player.setPosition(round(self.timeline_time_value * 1000))
+        if self.timeline_has_bgm and (seek_audio or (images_only(self.project) and self.timeline_playing)):
+            self.sync_background_music_to_timeline(self.timeline_time_value, seek=seek_audio, play=self.timeline_playing)
     def toggle_timeline(self):
+        if self._voice_preview_pending:return
         if not self.timeline_preview.duration(): return
         if self.timeline_playing:
             self.pause_timeline(); return
         if self.timeline_time_value >= self.timeline_preview.duration(): self.set_timeline_time(0, True)
-        if self.timeline_has_audio:
+        image_mode=images_only(self.project)
+        if self.timeline_has_audio and not image_mode:
             self.timeline_player.setPosition(round(self.timeline_time_value * 1000)); self.timeline_player.play()
-        if self.timeline_has_bgm:
+        if self.timeline_has_bgm and not image_mode:
             self.timeline_bgm_player.setPosition(round(self.timeline_time_value * 1000)); self.timeline_bgm_player.play()
-        if not self.timeline_has_audio and not self.timeline_has_bgm: self.timeline_clock.start()
+        if image_mode or (not self.timeline_has_audio and not self.timeline_has_bgm): self.timeline_clock.start()
         self.timeline_playing = True; self.timeline_play.setText("Pause"); self.timeline_timer.start()
+        if image_mode and self.timeline_has_bgm: self.sync_background_music_to_timeline(self.timeline_time_value, seek=True, play=True)
+        self.follow_playing_panel()
+        self.sync_background_music_controls()
     def pause_timeline(self):
         if hasattr(self, "timeline_player") and self.timeline_has_audio: self.timeline_player.pause()
         if hasattr(self, "timeline_bgm_player") and self.timeline_has_bgm: self.timeline_bgm_player.pause()
         if hasattr(self, "timeline_timer"): self.timeline_timer.stop()
         if hasattr(self, "timeline_play"): self.timeline_play.setText("Play")
         self.timeline_playing = False
+        if hasattr(self,"background_music_preview_button"): self.sync_background_music_controls()
     def scrub_timeline(self, value):
         self.set_timeline_time(value / 1000, True)
-        if self.timeline_playing and not self.timeline_has_audio and not self.timeline_has_bgm: self.timeline_clock.start()
+        if self.timeline_playing and (images_only(self.project) or (not self.timeline_has_audio and not self.timeline_has_bgm)): self.timeline_clock.start()
     def update_timeline(self):
         if not self.timeline_playing: return
-        seconds = self.timeline_player.position() / 1000 if self.timeline_has_audio else self.timeline_bgm_player.position() / 1000 if self.timeline_has_bgm else self.timeline_time_value + self.timeline_clock.elapsed() / 1000
-        if not self.timeline_has_audio and not self.timeline_has_bgm: self.timeline_clock.restart()
+        image_mode=images_only(self.project)
+        if image_mode or (not self.timeline_has_audio and not self.timeline_has_bgm):
+            seconds=self.timeline_time_value + self.timeline_clock.elapsed()/1000; self.timeline_clock.restart()
+        else:
+            seconds = self.timeline_player.position() / 1000 if self.timeline_has_audio else self.timeline_bgm_player.position() / 1000
         if seconds >= self.timeline_preview.duration(): self.set_timeline_time(self.timeline_preview.duration(), True); self.pause_timeline(); return
         self.set_timeline_time(seconds)
     def next_render_path(self, preview):
@@ -838,18 +1295,62 @@ class MainWindow(QMainWindow):
         while (output_dir/f"{stem}_{index:03d}.mp4").exists(): index+=1
         return str(output_dir/f"{stem}_{index:03d}.mp4")
     def start_render(self,preview):
+        if getattr(self,"worker",None) and self.worker.isRunning():
+            self.status.setText("A render is already running."); return
+        if self.script_debounce.isActive(): self.apply_script()
         default_path=self.next_render_path(preview)
         p=QFileDialog.getSaveFileName(self,"Export video",default_path,"MP4 (*.mp4)")[0]
         if not p:return
-        self.cancel_event=threading.Event(); self.worker=Worker(lambda report:render(copy.deepcopy(self.project),p,preview,report,self.cancel_event)); self.worker.progress.connect(self.progress.setValue); self.worker.done.connect(lambda _:self.render_finished(p)); self.worker.failed.connect(self.error); self.worker.start(); self.cancel.setEnabled(True); self.status.setText("Rendering…")
+        if QSystemTrayIcon.isSystemTrayAvailable(): self.render_notifications.show()
+        project = copy.deepcopy(self.project)
+        cancel = self.cancel_event = threading.Event()
+        def export(report):
+            if preview or images_only(project):
+                render(project, p, preview, report, cancel)
+                return ""
+            project.background_music_enabled = False
+            render(project, p, preview, lambda progress: report(int(progress * .95)), cancel)
+            try:
+                music_output = export_youtube_copy(Path(p), panel_render_timeline(project)[-1][2], cancel)
+            except Exception as error:
+                reason = "Cancelled." if cancel.is_set() else str(error)
+                return f"Music copy could not be saved. {reason}"
+            return f"Music copy saved as {music_output.name}."
+        self.worker = Worker(export)
+        self.worker.progress.connect(self.progress.setValue)
+        self.worker.done.connect(lambda message: self.render_finished(p, preview, message))
+        self.worker.failed.connect(self.error)
+        self.worker.start()
+        self.cancel.setEnabled(True)
+        self.status.setText("Rendering…")
     def cancel_render(self):
         if hasattr(self,"cancel_event"): self.cancel_event.set(); self.status.setText("Cancelling render…")
-    def render_finished(self,path): self.cancel.setEnabled(False); self.status.setText(f"Rendered: {path}")
+    def render_finished(self,path,preview=False,music_message=""):
+        status = f"Rendered: {path}"
+        if music_message: status += f"  {music_message}"
+        self.cancel.setEnabled(False); self.progress.setValue(100); self.status.setText(status)
+        if QSystemTrayIcon.isSystemTrayAvailable() and QSystemTrayIcon.supportsMessages():
+            self.render_notifications.show()
+            title="Preview render complete" if preview else "Render complete"
+            message = f"Your video is ready: {Path(path).name}"
+            if music_message: message += f"\n{music_message}"
+            self.render_notifications.showMessage(title,f"{message}\nClick to return to Manhwa Automation.",QSystemTrayIcon.MessageIcon.Information,10_000)
+        QApplication.alert(self,10_000)
+    def show_after_render_notification(self):
+        if self.isMinimized(): self.showNormal()
+        self.show(); self.raise_(); self.activateWindow()
     def caption_settings(self):
-        self.set_settings_tab(3); self.caption_style_section.setFocus()
+        self.set_settings_tab(5); self.caption_style_section.setFocus()
         QTimer.singleShot(0,lambda:self.captions_scroll.ensureWidgetVisible(self.caption_style_section))
     def error(self,message): logging.error(message); self.cancel.setEnabled(False); QMessageBox.critical(self,"Manhwa Automation",message); self.status.setText("Operation failed — see message.")
 
-def run():
-    configure_logging(); app=QApplication(sys.argv); app.setStyle("Fusion"); app.setWindowIcon(app_logo()); configure_dark_palette(app); style_path=Path(__file__).with_name("styles.qss"); icons=(asset_root()/"assets"/"icons").as_posix(); app.setStyleSheet(style_path.read_text(encoding="utf-8").replace("{ICONS}",icons))
-    w=MainWindow(); w.showMaximized(); sys.exit(app.exec())
+def run(startup_check=False):
+    configure_logging(); app=QApplication(sys.argv); register_montserrat_fonts(); app.setStyle("Fusion"); app.setWindowIcon(app_logo()); configure_dark_palette(app); style_path=Path(__file__).with_name("styles.qss"); icons=(asset_root()/"assets"/"icons").as_posix(); app.setStyleSheet(style_path.read_text(encoding="utf-8").replace("{ICONS}",icons))
+    w=MainWindow()
+    if startup_check:
+        for worker in w._thumbnail_workers: worker.wait()
+        QTimer.singleShot(0,w.close)
+        QTimer.singleShot(0,app.quit)
+    else:
+        w.showMaximized()
+    return app.exec()
