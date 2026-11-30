@@ -4,7 +4,7 @@ This Windows x64 candidate is for your own local use, as requested. Automated ed
 
 ## Install, update, remove, or roll back
 
-Extract the entire candidate ZIP to a folder, then double-click **Install.cmd**. Review the installer output. Installation is for the current user at `%LOCALAPPDATA%\ManhwaStudioCandidate`; administrator access is unnecessary. A separate **Manhwa Studio Candidate** Start menu shortcut and uninstall entry are created. The Qt launcher and file associations are unchanged.
+Extract the entire candidate ZIP to a folder, then double-click **Install.cmd**. Review the installer output. Installation is for the current user at `%LOCALAPPDATA%\Programs\ManhwaStudioCandidate`; administrator access is unnecessary. A separate **Manhwa Studio Candidate** Start menu shortcut and uninstall entry are created. The Qt launcher and file associations are unchanged.
 
 All payload files are checked against SHA-256 hashes before installation. An update verifies the existing managed installation, stages the new one, and retains one previous candidate beside it. Close the candidate before updating. **Rollback.cmd** swaps the candidate with the retained previous version. It does not convert project files. Back up projects before trying a different application version.
 

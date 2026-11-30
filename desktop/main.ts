@@ -47,7 +47,8 @@ protocol.registerSchemesAsPrivileged([{ scheme: 'manhwa-media', privileges: { st
 
 const root = path.resolve(__dirname, '../..');
 const homeChecking = process.argv.includes('--startup-check') && process.argv.includes('--home-check');
-const projectsDirectory = homeChecking ? path.join(root, 'build', 'home-check-projects') : path.join(app.isPackaged ? path.join(app.getPath('desktop'), 'Manhwa Automation') : root, 'projects');
+const userWorkspace = app.isPackaged ? path.join(app.getPath('documents'), 'Manhwa Automation') : root;
+const projectsDirectory = homeChecking ? path.join(root, 'build', 'home-check-projects') : path.join(userWorkspace, 'projects');
 const exportDirectory = path.join(path.dirname(projectsDirectory), 'output');
 const checking = process.argv.includes('--startup-check');
 const notificationChecking = checking && process.argv.includes('--notification-check');

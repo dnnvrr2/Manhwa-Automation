@@ -12,7 +12,7 @@ if ($TestRoot) {
     $repositoryBuild = [IO.Path]::GetFullPath((Join-Path (Get-Location).Path 'build'))
     if ((Split-Path $testBase -Parent) -ne $repositoryBuild -or (Split-Path $testBase -Leaf) -notlike 'installer-test-*') { throw 'Test installations must use a named installer-test folder directly under this checkout build directory.' }
     $installBase = $testBase
-} else { $installBase = [IO.Path]::GetFullPath($env:LOCALAPPDATA) }
+} else { $installBase = [IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'Programs')) }
 $installPath = [IO.Path]::GetFullPath((Join-Path $installBase $installLeaf))
 $previousPath = $installPath + '.previous'
 $stagePath = $installPath + '.staging'
